@@ -205,7 +205,6 @@ def test_chain_where_segment_mapping_preserves_literal_connectors(literal):
     "users.status='active' and",
     "users.status='active' and users.id>0 users.status='paid'",
     "users.status='active' users.status='paid'",
-    "users.status='active' or users.status='paid'",
 ])
 def test_chain_unmappable_where_segments_fail_closed(predicates):
     result = generate(
@@ -383,13 +382,13 @@ def test_chain_like_ignores_clause_words_in_comments():
     assert "WHERE shipments.region LIKE 'east%'" in result.sql
 
 
-def test_chain_or_predicate_fails_closed():
+def test_chain_or_predicate_is_supported_for_same_owner():
     result = generate(
         "show users.status joined with orders joined with shipments where users.status = 'active' or users.status = 'pending'",
         schema(),
     )
-    assert result.success is False
-    assert result.sql is None
+    assert result.success, result.explanation
+    assert "WHERE (users.status = 'active' OR users.status = 'pending')" in result.sql
 
 
 @pytest.mark.parametrize("text", [
@@ -800,3 +799,104 @@ def test_left_chain_sql_parses_in_all_dialects(dialect):
     )
     assert result.success, result.explanation
     assert sqlglot.parse_one(result.sql, read=dialect) is not None
+
+
+@pytest.mark.parametrize("text,expected", [
+    (
+        ("show users.status joined with orders joined with shipments "
+         "where users.status = 'active' or users.status = 'pending'"),
+        "WHERE (users.status = 'active' OR users.status = 'pending')",
+    ),
+    (
+        ("show users.status joined with orders joined with shipments "
+         "where users.status = 'active' and (users.status = 'pending' or users.status = 'disabled')"),
+        "WHERE users.status = 'active' AND (users.status = 'pending' OR users.status = 'disabled')",
+    ),
+])
+def test_physical_chain_same_owner_or_preserves_parentheses(text, expected):
+    result = generate(text, schema())
+    assert result.success, result.explanation
+    assert expected in result.sql
+
+
+@pytest.mark.parametrize("text,expected", [
+    (
+        ("show users.status left joined with orders left joined with shipments "
+         "where users.status = 'active' or users.status = 'pending'"),
+        "WHERE (users.status = 'active' OR users.status = 'pending')",
+    ),
+    (
+        ("show users.status left joined with orders left joined with shipments "
+         "where orders.status = 'paid' or orders.status = 'pending'"),
+        "AND (orders.status = 'paid' OR orders.status = 'pending')",
+    ),
+    (
+        ("show users.status left joined with orders left joined with shipments "
+         "where shipments.region = 'east' or shipments.region = 'west'"),
+        "AND (shipments.region = 'east' OR shipments.region = 'west')",
+    ),
+])
+def test_left_chain_same_owner_or_uses_where_or_join_on(text, expected):
+    result = generate(text, schema())
+    assert result.success, result.explanation
+    assert expected in result.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status joined with orders joined with shipments where users.status = 'active' or orders.status = 'paid'",
+    "show users.status left joined with orders left joined with shipments where users.status = 'active' or orders.status = 'paid'",
+    "show users.status left joined with orders left joined with shipments where users.status = 'active' and (orders.status = 'paid' or users.status = 'pending')",
+])
+def test_physical_chain_cross_owner_or_fails_closed(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status joined with orders joined with shipments whose users.status is active or users.status is pending",
+    "show users.status left joined with orders left joined with shipments whose orders.status is paid or orders.status is pending",
+])
+def test_physical_chain_whose_or_preserves_owner(text):
+    result = generate(text, schema())
+    assert result.success, result.explanation
+
+
+@pytest.mark.parametrize("predicate", [
+    "orders.status in ('paid') or orders.status = 'pending'",
+    "orders.id between 1 and 5 or orders.id between 10 and 20",
+    "shipments.region like 'east%' or shipments.region like 'west%'",
+])
+def test_left_chain_scalar_predicates_can_form_same_owner_or(predicate):
+    result = generate(
+        "show users.status left joined with orders left joined with shipments where "
+        + predicate,
+        schema(),
+    )
+    assert result.success, result.explanation
+
+
+@pytest.mark.parametrize("predicate", [
+    "not (users.status = 'active' or users.status = 'pending')",
+    "orders.id not between 1 and 5",
+    "orders.status in (select status from orders)",
+    "shipments.region like lower('east%')",
+])
+def test_physical_chain_unsupported_boolean_predicates_fail_closed(predicate):
+    result = generate(
+        "show users.status left joined with orders left joined with shipments where "
+        + predicate,
+        schema(),
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_physical_chain_or_words_in_literals_and_comments_are_ignored():
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where orders.status = 'paid OR pending' /* OR orders.status = 'x' */",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "orders.status = 'paid OR pending'" in result.sql

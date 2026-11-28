@@ -75,6 +75,7 @@ from .intent import (
 )
 from .models import NL2SQLResult
 from .predicates import extract_conditions as _extract_conditions_enhanced_impl
+from .predicates import parse_predicate_tree
 from .renderer import add_limit as _add_limit_impl
 from .renderer import render_sql as _render_sql_impl
 from .resolution import (
@@ -1846,11 +1847,23 @@ class PipelineNL2SQLGenerator:
         executable = mask_nl2sql_non_executable(original)
         where = re.search(r"\bwhere\b", executable, re.IGNORECASE)
         if where is None:
-            if re.search(r"\bwhose\b", executable, re.IGNORECASE):
-                return []
+            whose = re.search(r"\bwhose\b", executable, re.IGNORECASE)
+            if whose is not None:
+                if re.search(r"\bor\b", executable[whose.end():], re.IGNORECASE):
+                    parsed_whose = self._schema_parse_whose_list(original)
+                    synthetic = "where " + " or ".join(
+                        f"{item.raw_column} {item.operator} {item.literal}"
+                        for item in parsed_whose
+                    )
+                    return self._schema_resolve_chain_where_conditions(
+                        synthetic, synthetic, table, schema, joins,
+                    )
+                else:
+                    return []
             if self._extract_conditions_enhanced(text, original):
                 raise SchemaValidationError("physical chain conditions have no WHERE mapping")
-            return []
+            if where is None:
+                return []
         start, end = where.end(), len(original)
         boundary = re.search(
             r"\b(?:group(?:ed)?\s+by|(?:order(?:ed)?|sort(?:ed)?)\s+by|limit|top)\b",
@@ -1859,6 +1872,14 @@ class PipelineNL2SQLGenerator:
         )
         if boundary is not None:
             end = start + boundary.start()
+        boolean_text = executable[start:end]
+        if re.search(r"\bor\b", boolean_text, re.IGNORECASE) or (
+            re.search(r"[()]", boolean_text)
+            and re.search(r"\band\b|\bor\b", boolean_text, re.IGNORECASE)
+        ):
+            return self._schema_resolve_chain_boolean_conditions(
+                text, original, start, end, table, schema, joins,
+            )
         separators: list[re.Match[str]] = []
         depth = 0
         between_pending = False
@@ -1947,6 +1968,163 @@ class PipelineNL2SQLGenerator:
             condition = f"{owner.name}.{canonical} {operator} {rhs}"
             conditions.append(condition)
         return conditions
+
+    def _schema_resolve_chain_boolean_conditions(
+        self,
+        text: str,
+        original: str,
+        start: int,
+        end: int,
+        table: SchemaTableContext,
+        schema: SchemaContext,
+        joins: list[dict],
+    ) -> list[str]:
+        executable = mask_nl2sql_non_executable(original[start:end])
+        connector_matches: list[tuple[int, int]] = []
+        between_pending = False
+        for match in re.finditer(r"\bbetween\b|\band\b|\bor\b", executable, re.IGNORECASE):
+            value = match.group(0).casefold()
+            if value == "between":
+                between_pending = True
+            elif value == "and" and between_pending:
+                between_pending = False
+            else:
+                connector_matches.append((match.start(), match.end()))
+
+        source_segment = original[start:end]
+
+        def trim_parentheses(left: int, right: int) -> tuple[int, int]:
+            while left < right and source_segment[left].isspace():
+                left += 1
+            while left < right and source_segment[right - 1].isspace():
+                right -= 1
+            while (
+                left < right
+                and source_segment[right - 1] == ")"
+                and source_segment[left:right].count(")") > source_segment[left:right].count("(")
+            ):
+                right -= 1
+                while left < right and source_segment[right - 1].isspace():
+                    right -= 1
+            while left < right and source_segment[left] == "(":
+                left += 1
+                while left < right and source_segment[left].isspace():
+                    left += 1
+                if right <= left or source_segment[right - 1] != ")":
+                    break
+                right -= 1
+                while left < right and source_segment[right - 1].isspace():
+                    right -= 1
+            return left, right
+
+        leaf_spans: list[tuple[int, int]] = []
+        cursor = 0
+        for connector_start, connector_end in connector_matches:
+            leaf_start, leaf_end = trim_parentheses(cursor, connector_start)
+            if leaf_start >= leaf_end:
+                raise SchemaValidationError("physical chain boolean leaf is empty")
+            leaf_spans.append((leaf_start, leaf_end))
+            cursor = connector_end
+        leaf_start, leaf_end = trim_parentheses(cursor, len(executable))
+        if leaf_start >= leaf_end:
+            raise SchemaValidationError("physical chain boolean leaf is empty")
+        leaf_spans.append((leaf_start, leaf_end))
+
+        chain_tables = self._schema_chain_tables(table, joins, schema)
+        lhs_pattern = re.compile(
+            r"\s*([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s*"
+            r"(?:IS\s+NOT\b|ISN'T\b|IS\b|NOT\s+IN\b|IN\b|BETWEEN\b|NOT\s+LIKE\b|LIKE\b|!=|<>|>=|<=|=|>|<)",
+            re.IGNORECASE,
+        )
+        leaves: list[tuple[int, int, str, str | None]] = []
+        for leaf_start, leaf_end in leaf_spans:
+            leaf_text = original[start + leaf_start:start + leaf_end]
+            normalized = mask_nl2sql_non_executable(leaf_text)
+            lhs = lhs_pattern.match(normalized)
+            if lhs is None:
+                raise SchemaValidationError("physical chain boolean leaf is unsupported")
+            owner, canonical = self._schema_chain_resolve_column(
+                lhs.group(1).split("."), chain_tables, schema,
+            )
+            extracted = self._extract_conditions_enhanced(leaf_text, leaf_text)
+            if not extracted and re.search(r"\b(?:LIKE|NOT\s+LIKE)\b", normalized, re.IGNORECASE):
+                like_match = re.search(
+                    r"\b(?:NOT\s+LIKE|LIKE)\s+(?P<literal>'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")",
+                    leaf_text,
+                    re.IGNORECASE,
+                )
+                if like_match is not None:
+                    operator_match = re.search(r"\bNOT\s+LIKE\b|\bLIKE\b", leaf_text, re.IGNORECASE)
+                    if operator_match is None:
+                        raise SchemaValidationError("physical chain LIKE operator is invalid")
+                    extracted = [
+                        f"{lhs.group(1)} {'NOT LIKE' if operator_match.group(0).casefold().startswith('not') else 'LIKE'} {like_match.group('literal')}"
+                    ]
+            if re.search(r"\b(?:IN|NOT\s+IN)\b", normalized, re.IGNORECASE):
+                in_match = re.search(
+                    r"\b(?:NOT\s+IN|IN)\s*(\([^)]*\))",
+                    leaf_text,
+                    re.IGNORECASE,
+                )
+                if in_match is not None:
+                    operator_match = re.search(r"\bNOT\s+IN\b|\bIN\b", leaf_text, re.IGNORECASE)
+                    if operator_match is None:
+                        raise SchemaValidationError("physical chain IN operator is invalid")
+                    extracted = [
+                        f"{lhs.group(1)} {'NOT IN' if operator_match.group(0).casefold().startswith('not') else 'IN'} {in_match.group(1)}"
+                    ]
+            if extracted and len(extracted) == 1:
+                extracted[0] = extracted[0].replace("IN (''", "IN ('", 1)
+            if extracted and len(extracted) == 1 and extracted[0].startswith("(") and extracted[0].endswith(")"):
+                extracted = [extracted[0][1:-1].strip()]
+            if extracted and len(extracted) == 1 and "IN (''" in extracted[0]:
+                extracted[0] = extracted[0].replace("IN (''", "IN ('", 1)
+            if len(extracted) != 1:
+                raise SchemaValidationError("physical chain boolean leaf is ambiguous")
+            condition = extracted[0]
+            condition_lhs = lhs_pattern.match(mask_nl2sql_non_executable(condition))
+            if condition_lhs is None:
+                raise SchemaValidationError("physical chain boolean leaf is invalid")
+            condition = (
+                condition[:condition_lhs.start(1)]
+                + f"{owner.name}.{canonical}"
+                + condition[condition_lhs.end(1):]
+            )
+            leaves.append((leaf_start, leaf_end, condition, owner.name))
+
+        tree = parse_predicate_tree(original[start:end], leaves)
+
+        def owners(node) -> set[str]:
+            if node.kind == "LEAF":
+                return {node.owner or ""}
+            result: set[str] = set()
+            for child in node.children:
+                result.update(owners(child))
+            return result
+
+        def serialize(node, parent_kind: str | None = None) -> str:
+            if node.kind == "LEAF":
+                return node.value or ""
+            if node.kind == "PAREN":
+                child = serialize(node.children[0])
+                return child if child.startswith("(") and child.endswith(")") else f"({child})"
+            rendered = f" {node.kind} ".join(serialize(child, node.kind) for child in node.children)
+            if node.kind == "OR" or parent_kind == "AND" and node.kind == "OR":
+                return f"({rendered})"
+            return rendered
+
+        def groups(node) -> list[tuple[str, str]]:
+            if node.kind == "AND" and node.start == 0 and node.end == len(original[start:end]):
+                result: list[tuple[str, str]] = []
+                for child in node.children:
+                    result.extend(groups(child))
+                return result
+            owner_set = owners(node)
+            if len(owner_set) != 1:
+                raise SchemaValidationError("physical chain OR crosses predicate owners")
+            return [(next(iter(owner_set)), serialize(node))]
+
+        return [condition for _, condition in groups(tree)]
 
     @staticmethod
     def _schema_chain_tables(
@@ -2322,7 +2500,7 @@ class PipelineNL2SQLGenerator:
         first = re.search(r"\bwhose\b", executable, re.IGNORECASE)
         if first is None:
             return []
-        if re.search(r"\bor\b|[()]", executable[first.start():], re.IGNORECASE):
+        if re.search(r"[()]", executable[first.start():], re.IGNORECASE):
             raise SchemaValidationError("OR and nested whose predicates are unsupported")
         parsed: list[_SchemaWhoseParsed] = []
         offset = first.start()
@@ -2358,7 +2536,7 @@ class PipelineNL2SQLGenerator:
             if offset == len(text):
                 break
             # Only AND and the two supported commas introduce another term.
-            connector = re.match(r"and\b|[,，]", executable[offset:], re.IGNORECASE)
+            connector = re.match(r"and\b|or\b|[,，]", executable[offset:], re.IGNORECASE)
             if connector is not None:
                 span_start = offset
                 offset += connector.end()
@@ -3490,8 +3668,16 @@ class PipelineNL2SQLGenerator:
                 condition_text = self._schema_mask_span(condition_text, chain_span)
                 condition_original = self._schema_mask_span(condition_original, chain_span)
             metric_text = self._schema_mask_spans(metric_text, whose_spans)
-            condition_text = self._schema_mask_spans(condition_text, whose_spans)
-            condition_original = self._schema_mask_spans(condition_original, whose_spans)
+            whose_boolean_tail = bool(
+                parsed_whose_list
+                and any(
+                    re.search(r"\bor\b", mask_nl2sql_non_executable(text)[item.span[1]:], re.IGNORECASE)
+                    for item in parsed_whose_list
+                )
+            )
+            if not whose_boolean_tail:
+                condition_text = self._schema_mask_spans(condition_text, whose_spans)
+                condition_original = self._schema_mask_spans(condition_original, whose_spans)
             count_metric = self._schema_resolve_count_metric(
                 text_lower, table_context, schema
             )
@@ -3560,7 +3746,7 @@ class PipelineNL2SQLGenerator:
             if physical_chain_resolution is not None:
                 if parsed_whose_list and not ordinary_conditions:
                     pass
-                for item in parsed_whose_list:
+                for item in parsed_whose_list if not whose_boolean_tail else []:
                     whose_owner, whose_column = self._schema_chain_resolve_column(
                         item.raw_column.split("."),
                         self._schema_chain_tables(table_context, joins, schema),
@@ -3583,7 +3769,7 @@ class PipelineNL2SQLGenerator:
                     base_conditions: list[str] = []
                     for condition in conditions:
                         owner_match = re.match(
-                            r"\s*([A-Za-z_][A-Za-z0-9_$]*)\.([A-Za-z_][A-Za-z0-9_$]*)\b",
+                            r"\s*\(*\s*([A-Za-z_][A-Za-z0-9_$]*)\.([A-Za-z_][A-Za-z0-9_$]*)\b",
                             condition,
                         )
                         if owner_match is None:
