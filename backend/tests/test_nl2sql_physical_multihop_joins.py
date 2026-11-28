@@ -53,12 +53,273 @@ def test_invalid_chain_forms_fail_closed(text):
     assert result.sql is None
 
 
-def test_chain_select_star_fails_but_direct_star_remains_legacy():
-    chain = generate("users joined with orders joined with shipments", schema())
+def test_direct_select_star_remains_legacy():
     direct = generate("users joined with orders", schema())
-    assert chain.success is False
     assert direct.success
     assert "SELECT *" in direct.sql
+
+
+CHAIN_WILDCARD_COLUMNS = (
+    "users.id, users.status, users.tenant_id, "
+    "orders.id, orders.status, orders.tenant_id, orders.user_id, "
+    "shipments.id, shipments.order_id, shipments.product_id, shipments.region, shipments.tenant_id"
+)
+
+
+def _select_clause(sql: str) -> str:
+    return sql.splitlines()[1]
+
+
+@pytest.mark.parametrize("prefix", ["show all users", "show all columns users", "show * users"])
+def test_chain_wildcard_forms_expand_in_chain_order(prefix):
+    result = generate(prefix + " joined with orders joined with shipments", schema())
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == "SELECT " + CHAIN_WILDCARD_COLUMNS
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            "show users.status and orders.* joined with orders joined with shipments",
+            "SELECT users.status, orders.id, orders.status, orders.tenant_id, orders.user_id",
+        ),
+        (
+            "show users.status and shipments.* joined with orders joined with shipments",
+            "SELECT users.status, shipments.id, shipments.order_id, shipments.product_id, shipments.region, shipments.tenant_id",
+        ),
+        (
+            "show users.* and shipments.* joined with orders joined with shipments",
+            "SELECT users.id, users.status, users.tenant_id, shipments.id, shipments.order_id, shipments.product_id, shipments.region, shipments.tenant_id",
+        ),
+    ],
+)
+def test_chain_table_wildcards_support_joined_tables_and_multiple_wildcards(text, expected):
+    result = generate(text, schema())
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "show users.* and orders.status joined with orders joined with shipments",
+    "show orders.status and users.* joined with orders joined with shipments",
+    "show users.* and shipments.region joined with orders joined with shipments",
+    "show orders.* and users.* joined with orders joined with shipments",
+])
+def test_chain_wildcard_expansion_precedes_explicit_projection(text):
+    result = generate(text, schema())
+
+    assert result.success, result.explanation
+    select = _select_clause(result.sql)
+    if "orders.*" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, orders.id")
+    elif "shipments.region" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, shipments.region")
+    elif "shipments.*" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, shipments.id")
+    else:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, orders.status")
+    if "shipments.region" in text:
+        assert select.count("shipments.region") == 1
+    else:
+        assert select.count("orders.status") == 1
+
+
+def test_chain_wildcard_and_explicit_projection_deduplicate_columns():
+    result = generate(
+        "show all users and users.status and orders.id joined with orders joined with shipments",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == "SELECT " + CHAIN_WILDCARD_COLUMNS
+    assert _select_clause(result.sql).count("users.status") == 1
+    assert _select_clause(result.sql).count("orders.id") == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show all users and orders.* joined with orders joined with shipments",
+        "show all users and shipments.* joined with orders joined with shipments",
+    ],
+)
+def test_chain_all_and_table_wildcard_combinations_deduplicate(text):
+    result = generate(text, schema())
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == "SELECT " + CHAIN_WILDCARD_COLUMNS
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show all users joined with orders joined with shipments where orders.status = 'paid'",
+        "show all users joined with orders joined with shipments whose orders.status is paid",
+        "show all users left joined with orders left joined with shipments where orders.status = 'paid'",
+        "show all users joined with orders joined with shipments order by orders.status desc limit 5",
+    ],
+)
+def test_chain_wildcard_keeps_filter_join_order_and_limit_out_of_projection(text):
+    result = generate(text, schema())
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == "SELECT " + CHAIN_WILDCARD_COLUMNS
+    if "left joined" in text:
+        assert "orders.status = 'paid'" in result.sql.split("LEFT JOIN orders ON ", 1)[1]
+    elif "where" in text:
+        assert "WHERE orders.status" in result.sql
+    elif "whose" in text:
+        assert "WHERE orders.status = 'paid'" in result.sql
+    if "order by" in text:
+        assert "ORDER BY orders.status DESC" in result.sql
+        assert result.sql.endswith("LIMIT 5")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show all users and count joined with orders joined with shipments",
+        "show users.* and count joined with orders joined with shipments",
+        "show all users joined with orders joined with shipments group by users.id",
+        "show all users joined with orders joined with shipments order by count desc",
+        "show distinct all users and count joined with orders joined with shipments",
+    ],
+)
+def test_chain_wildcard_with_aggregate_or_group_fails_closed(text):
+    result = generate(text, schema())
+
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_chain_distinct_wildcard_expands_with_complete_metadata():
+    result = generate(
+        "show distinct all users joined with orders joined with shipments",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert _select_clause(result.sql) == "SELECT DISTINCT " + CHAIN_WILDCARD_COLUMNS
+
+
+def test_chain_wildcard_expansion_is_deterministic():
+    text = "show all users joined with orders joined with shipments"
+    first = generate(text, schema())
+    second = generate(text, schema())
+
+    assert first.success and second.success
+    assert first.sql == second.sql
+    assert first.explanation == second.explanation
+    assert first.evidence == second.evidence
+
+
+def test_chain_wildcard_expansion_executes_in_sqlite():
+    result = generate(
+        "show all users joined with orders joined with shipments",
+        schema(),
+    )
+    assert result.success, result.explanation
+
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        "CREATE TABLE users(tenant_id INTEGER,id INTEGER,status TEXT);"
+        "CREATE TABLE orders(tenant_id INTEGER,id INTEGER,user_id INTEGER,status TEXT);"
+        "CREATE TABLE shipments(tenant_id INTEGER,id INTEGER,order_id INTEGER,product_id INTEGER,region TEXT);"
+        "INSERT INTO users VALUES (1,1,'active');"
+        "INSERT INTO orders VALUES (1,10,1,'paid');"
+        "INSERT INTO shipments VALUES (1,100,10,20,'east');"
+    )
+
+    rows = connection.execute(result.sql.split("\n", 1)[1]).fetchall()
+    assert rows == [
+        (1, "active", 1, 10, "paid", 1, 1, 100, 10, 20, "east", 1),
+    ]
+
+
+def _schema_mapping(context: SchemaContext) -> dict:
+    return {
+        "tables": [
+            {
+                "name": table.name,
+                "columns": [{"name": column} for column in sorted(table.columns)],
+                "primary_key": list(table.primary_key),
+            }
+            for table in context.tables
+        ],
+        "relationships": [
+            {
+                "from_table": relationship.from_table,
+                "to_table": relationship.to_table,
+                "columns": [
+                    {"from_column": left, "to_column": right}
+                    for left, right in relationship.column_pairs
+                ],
+            }
+            for relationship in context.relationships
+        ],
+    }
+
+
+def test_chain_wildcard_requires_metadata_for_every_table():
+    mapping = _schema_mapping(schema())
+    mapping["tables"][1]["columns"] = []
+
+    result = generate(
+        "show all users joined with orders joined with shipments",
+        SchemaContext.from_mapping(mapping),
+    )
+
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_chain_wildcard_enforces_expansion_limit_without_partial_projection():
+    mapping = _schema_mapping(schema())
+    mapping["tables"][0]["columns"] = [
+        {"name": "tenant_id"},
+        {"name": "id"},
+        *[{"name": f"extra_{index}"} for index in range(255)],
+    ]
+
+    result = generate(
+        "show all users joined with orders joined with shipments",
+        SchemaContext.from_mapping(mapping),
+    )
+
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show * joined with orders joined with shipments",
+        "show all joined with orders joined with shipments",
+        "show everything users joined with orders joined with shipments",
+        "show users.status and unknown.* joined with orders joined with shipments",
+        "show users.status and products.* joined with orders joined with shipments",
+    ],
+)
+def test_chain_wildcard_requires_explicit_base_and_chain_table(text):
+    result = generate(text, schema())
+
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_chain_wildcard_sql_parses_in_all_dialects(dialect):
+    result = generate(
+        "show all users joined with orders joined with shipments",
+        schema(),
+        dialect,
+    )
+
+    assert result.success, result.explanation
+    assert sqlglot.parse_one(result.sql, read=dialect) is not None
 
 
 @pytest.mark.parametrize("text", [

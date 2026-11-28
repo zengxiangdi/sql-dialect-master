@@ -2199,6 +2199,91 @@ class PipelineNL2SQLGenerator:
         )
         if boundary is not None:
             projection = projection[:boundary.start()]
+        wildcard_tables: list[SchemaTableContext] = []
+        wildcard_all = bool(re.search(
+            r"\b(?:all(?:\s+columns)?)\b|(?<![\w$.])\*(?![\w$])",
+            projection,
+            re.IGNORECASE,
+        ))
+        wildcard_matches = list(re.finditer(
+            r"\b([A-Za-z_][A-Za-z0-9_$]*)\.\*",
+            projection,
+            re.IGNORECASE,
+        ))
+        if wildcard_all or wildcard_matches:
+            if re.search(r"\b(?:count|sum|avg|min|max)\s*\(", executable, re.IGNORECASE):
+                raise SchemaValidationError("physical chain wildcard cannot combine with aggregate")
+            if re.search(r"\bgroup(?:ed)?\s+by\b", executable, re.IGNORECASE):
+                raise SchemaValidationError("physical chain wildcard cannot combine with GROUP BY")
+            if wildcard_all:
+                wildcard_tables = list(tables)
+            for match in wildcard_matches:
+                candidates = schema.table_candidates(match.group(1))
+                if len(candidates) != 1 or candidates[0].key not in {item.key for item in tables}:
+                    raise SchemaValidationError("physical chain wildcard table is outside the chain")
+                if candidates[0].key not in {item.key for item in wildcard_tables}:
+                    wildcard_tables.append(candidates[0])
+            if not wildcard_tables:
+                raise SchemaValidationError("physical chain wildcard has no table")
+            if any(not item.has_column_metadata or not item.columns for item in wildcard_tables):
+                raise SchemaValidationError("physical chain wildcard requires complete column metadata")
+
+            expanded: list[str] = []
+            seen_expanded: set[tuple[str, str]] = set()
+            for chain_table in tables:
+                if chain_table.key not in {item.key for item in wildcard_tables}:
+                    continue
+                for column in sorted(chain_table.columns, key=lambda value: (value.casefold(), value)):
+                    key = (chain_table.key, column.casefold())
+                    if key in seen_expanded:
+                        continue
+                    seen_expanded.add(key)
+                    expanded.append(f"{chain_table.name}.{column}")
+            if len(expanded) > 256:
+                raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
+
+            explicit_projection = re.sub(
+                r"\b(?:show\s+)?(?:all\s+columns|all|everything)(?:\s+[A-Za-z_][A-Za-z0-9_$]*)?\b|"
+                r"(?<![\w$])\*[\s]*[A-Za-z_][A-Za-z0-9_$]*\b|"
+                r"\b[A-Za-z_][A-Za-z0-9_$]*\.\*",
+                " ",
+                projection,
+                flags=re.IGNORECASE,
+            )
+            if not re.search(r"\b(?:show|select)\b", explicit_projection, re.IGNORECASE):
+                explicit_projection = "show " + explicit_projection
+            explicit_columns = self._schema_resolve_chain_explicit_columns(
+                explicit_projection, tables, schema,
+            )
+            for column in explicit_columns:
+                if column == "*":
+                    continue
+                owner, canonical = self._schema_chain_resolve_column(column.split("."), tables, schema)
+                key = (owner.key, canonical.casefold())
+                if key not in seen_expanded:
+                    seen_expanded.add(key)
+                    expanded.append(f"{owner.name}.{canonical}")
+            if len(expanded) > 256:
+                raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
+            explicit_by_table: dict[str, list[str]] = {}
+            for column in explicit_columns:
+                if column == "*":
+                    continue
+                owner, canonical = self._schema_chain_resolve_column(column.split("."), tables, schema)
+                value = f"{owner.name}.{canonical}"
+                explicit_by_table.setdefault(owner.key, []).append(value)
+            ordered: list[str] = []
+            for chain_table in tables:
+                table_columns = [
+                    column for column in expanded
+                    if column.casefold().startswith(f"{chain_table.name.casefold()}.")
+                ]
+                for column in table_columns + explicit_by_table.get(chain_table.key, []):
+                    if column not in ordered:
+                        ordered.append(column)
+            if len(ordered) > 256:
+                raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
+            return ordered
         projection = re.sub(
             r"\b(?:count|sum|avg|min|max)\s*\([^()]*\)",
             lambda match: " " * len(match.group(0)),
@@ -2247,6 +2332,28 @@ class PipelineNL2SQLGenerator:
                     raise SchemaValidationError("physical chain projection column is outside schema")
                 deduped.append(f"{projection_owner.name}.{projection_column}")
         return deduped or ["*"]
+
+    def _schema_resolve_chain_explicit_columns(
+        self,
+        projection: str,
+        tables: tuple[SchemaTableContext, ...],
+        schema: SchemaContext,
+    ) -> list[str]:
+        refs: list[tuple[int, str]] = []
+        for match in re.finditer(
+            r"(?<![\w$])([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)(?![\w$])",
+            mask_nl2sql_non_executable(projection),
+        ):
+            raw = match.group(1)
+            if raw.casefold() in {"show", "select", "and", "from", "all", "columns", "distinct", "unique"}:
+                continue
+            owner, canonical = self._schema_chain_resolve_column(raw.split("."), tables, schema)
+            refs.append((match.start(), f"{owner.name}.{canonical}"))
+        result: list[str] = []
+        for _, column in sorted(refs):
+            if column not in result:
+                result.append(column)
+        return result
 
     def _schema_resolve_chain_aggregations(
         self,
@@ -3180,7 +3287,17 @@ class PipelineNL2SQLGenerator:
             raise SchemaValidationError("physical join chain has no base")
         chain_name_keys = {name.casefold() for name in names}
         if len(before_mentions) > 1:
+            wildcard_base_syntax = re.search(
+                r"\b(?:show|select)\s+(?:(?:distinct|unique)\s+)?(?:all(?:\s+columns)?|\*)\s+"
+                r"[A-Za-z_][A-Za-z0-9_$]*\b",
+                before,
+                re.IGNORECASE,
+            ) is not None
             for mention in before_mentions:
+                if mention.key in chain_name_keys:
+                    continue
+                if wildcard_base_syntax:
+                    continue
                 if re.search(rf"\b{re.escape(mention.name)}\.", before, re.IGNORECASE) is None:
                     raise SchemaValidationError("physical chain base mentions are not qualified")
         explicit_bases = [mention for mention in before_mentions if mention.key not in chain_name_keys]
