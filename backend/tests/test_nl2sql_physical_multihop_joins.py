@@ -900,3 +900,98 @@ def test_physical_chain_or_words_in_literals_and_comments_are_ignored():
     )
     assert result.success, result.explanation
     assert "orders.status = 'paid OR pending'" in result.sql
+
+
+def test_left_chain_outer_and_joined_or_group_is_split_by_owner():
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where users.status = 'active' "
+        "and (orders.status = 'paid' or orders.status = 'pending')",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert "SELECT users.status" in result.sql
+    assert "WHERE users.status = 'active'" in result.sql
+    orders_join = result.sql.split("LEFT JOIN orders ON ", 1)[1].split("LEFT JOIN shipments", 1)[0]
+    assert "AND (orders.status = 'paid' OR orders.status = 'pending')" in orders_join
+    assert "orders.status = 'paid' OR orders.status = 'pending'" not in result.sql.split("WHERE ", 1)[-1]
+
+
+def test_left_chain_two_owner_or_groups_keep_outer_and_and_source_order():
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where (users.status = 'active' or users.status = 'pending') "
+        "and (orders.status = 'paid' or orders.status = 'pending')",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert "WHERE (users.status = 'active' OR users.status = 'pending')" in result.sql
+    orders_join = result.sql.split("LEFT JOIN orders ON ", 1)[1].split("LEFT JOIN shipments", 1)[0]
+    assert "AND (orders.status = 'paid' OR orders.status = 'pending')" in orders_join
+    assert "orders.status = 'paid' OR orders.status = 'pending'" not in result.sql.split("WHERE ", 1)[-1]
+
+
+def test_inner_chain_two_owner_or_groups_remain_top_level_where():
+    result = generate(
+        "show users.status joined with orders joined with shipments "
+        "where (users.status = 'active' or users.status = 'pending') "
+        "and (orders.status = 'paid' or orders.status = 'pending')",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert (
+        "WHERE (users.status = 'active' OR users.status = 'pending') "
+        "AND (orders.status = 'paid' OR orders.status = 'pending')"
+    ) in result.sql
+    assert "JOIN orders ON" in result.sql
+    assert "JOIN shipments ON" in result.sql
+
+
+def test_left_chain_target_owner_or_group_is_attached_to_target_join():
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where users.status = 'active' "
+        "and (shipments.region = 'east' or shipments.region = 'west')",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert "WHERE users.status = 'active'" in result.sql
+    shipments_join = result.sql.split("LEFT JOIN shipments ON ", 1)[1]
+    assert "AND (shipments.region = 'east' OR shipments.region = 'west')" in shipments_join
+    assert "shipments.region = 'east' OR shipments.region = 'west'" not in result.sql.split("WHERE ", 1)[-1]
+
+
+@pytest.mark.parametrize("operator,pattern", [
+    ("LIKE", "p%"),
+    ("LIKE", "%p"),
+    ("LIKE", "%p%"),
+    ("LIKE", "p"),
+    ("NOT LIKE", "p%"),
+])
+def test_left_chain_or_group_preserves_like_operator_and_pattern(operator, pattern):
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        f"where orders.status {operator.lower()} '{pattern}' or orders.status = 'paid'",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    orders_join = result.sql.split("LEFT JOIN orders ON ", 1)[1].split("LEFT JOIN shipments", 1)[0]
+    assert f"(orders.status {operator} '{pattern}'" in orders_join
+    assert "OR orders.status = 'paid')" in orders_join
+
+
+def test_left_chain_like_pattern_does_not_parse_quoted_or_or_comment_as_structure():
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where orders.status like 'p% OR q%' /* OR shipments.region = 'west' */",
+        schema(),
+    )
+
+    assert result.success, result.explanation
+    assert "orders.status LIKE 'p% OR q%'" in result.sql
+    assert "shipments.region" not in result.sql.split("LEFT JOIN shipments ON ", 1)[1]

@@ -1956,7 +1956,7 @@ class PipelineNL2SQLGenerator:
                     raise SchemaValidationError("physical chain BETWEEN requires scalar bounds")
             elif operator in {"LIKE", "NOT LIKE"}:
                 like_rhs = re.match(
-                    r"\s*(?:NOT\s+LIKE|LIKE)\s+(.+)\s*$",
+                    r"\s*(?:NOT\s+LIKE|LIKE)\s+((?:'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"))",
                     source[operator_start:],
                     re.IGNORECASE | re.DOTALL,
                 )
@@ -2001,6 +2001,7 @@ class PipelineNL2SQLGenerator:
             while (
                 left < right
                 and source_segment[right - 1] == ")"
+                and not re.search(r"\b(?:IN|NOT\s+IN)\b", source_segment[left:right], re.IGNORECASE)
                 and source_segment[left:right].count(")") > source_segment[left:right].count("(")
             ):
                 right -= 1
@@ -2017,15 +2018,34 @@ class PipelineNL2SQLGenerator:
                     right -= 1
             return left, right
 
+        def trim_gap(left: int, right: int) -> tuple[int, int]:
+            while left < right and source_segment[left].isspace():
+                left += 1
+            while left < right and source_segment[right - 1].isspace():
+                right -= 1
+            while left < right and source_segment[left] == "(":
+                left += 1
+                while left < right and source_segment[left].isspace():
+                    left += 1
+            while (
+                left < right
+                and source_segment[right - 1] == ")"
+                and not re.search(r"\b(?:IN|NOT\s+IN)\b", source_segment[left:right], re.IGNORECASE)
+            ):
+                right -= 1
+                while left < right and source_segment[right - 1].isspace():
+                    right -= 1
+            return left, right
+
         leaf_spans: list[tuple[int, int]] = []
         cursor = 0
         for connector_start, connector_end in connector_matches:
-            leaf_start, leaf_end = trim_parentheses(cursor, connector_start)
+            leaf_start, leaf_end = trim_gap(cursor, connector_start)
             if leaf_start >= leaf_end:
                 raise SchemaValidationError("physical chain boolean leaf is empty")
             leaf_spans.append((leaf_start, leaf_end))
             cursor = connector_end
-        leaf_start, leaf_end = trim_parentheses(cursor, len(executable))
+        leaf_start, leaf_end = trim_gap(cursor, len(executable))
         if leaf_start >= leaf_end:
             raise SchemaValidationError("physical chain boolean leaf is empty")
         leaf_spans.append((leaf_start, leaf_end))
@@ -2047,7 +2067,7 @@ class PipelineNL2SQLGenerator:
                 lhs.group(1).split("."), chain_tables, schema,
             )
             extracted = self._extract_conditions_enhanced(leaf_text, leaf_text)
-            if not extracted and re.search(r"\b(?:LIKE|NOT\s+LIKE)\b", normalized, re.IGNORECASE):
+            if re.search(r"\b(?:LIKE|NOT\s+LIKE)\b", normalized, re.IGNORECASE):
                 like_match = re.search(
                     r"\b(?:NOT\s+LIKE|LIKE)\s+(?P<literal>'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")",
                     leaf_text,
@@ -2114,7 +2134,7 @@ class PipelineNL2SQLGenerator:
             return rendered
 
         def groups(node) -> list[tuple[str, str]]:
-            if node.kind == "AND" and node.start == 0 and node.end == len(original[start:end]):
+            if node.kind == "AND":
                 result: list[tuple[str, str]] = []
                 for child in node.children:
                     result.extend(groups(child))
