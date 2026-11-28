@@ -102,6 +102,31 @@ def test_chain_table_wildcards_support_joined_tables_and_multiple_wildcards(text
     assert _select_clause(result.sql) == expected
 
 
+@pytest.mark.parametrize("text", [
+    "show users.* and orders.status joined with orders joined with shipments",
+    "show orders.status and users.* joined with orders joined with shipments",
+    "show users.* and shipments.region joined with orders joined with shipments",
+    "show orders.* and users.* joined with orders joined with shipments",
+])
+def test_chain_wildcard_expansion_precedes_explicit_projection(text):
+    result = generate(text, schema())
+
+    assert result.success, result.explanation
+    select = _select_clause(result.sql)
+    if "orders.*" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, orders.id")
+    elif "shipments.region" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, shipments.region")
+    elif "shipments.*" in text:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, shipments.id")
+    else:
+        assert select.startswith("SELECT users.id, users.status, users.tenant_id, orders.status")
+    if "shipments.region" in text:
+        assert select.count("shipments.region") == 1
+    else:
+        assert select.count("orders.status") == 1
+
+
 def test_chain_wildcard_and_explicit_projection_deduplicate_columns():
     result = generate(
         "show all users and users.status and orders.id joined with orders joined with shipments",

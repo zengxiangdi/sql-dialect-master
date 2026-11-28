@@ -2265,17 +2265,25 @@ class PipelineNL2SQLGenerator:
                     expanded.append(f"{owner.name}.{canonical}")
             if len(expanded) > 256:
                 raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
-            if not wildcard_all:
-                explicit_first: list[str] = []
-                for column in explicit_columns:
-                    owner, canonical = self._schema_chain_resolve_column(column.split("."), tables, schema)
-                    value = f"{owner.name}.{canonical}"
-                    if value not in explicit_first:
-                        explicit_first.append(value)
-                expanded = explicit_first + [
-                    column for column in expanded if column not in explicit_first
+            explicit_by_table: dict[str, list[str]] = {}
+            for column in explicit_columns:
+                if column == "*":
+                    continue
+                owner, canonical = self._schema_chain_resolve_column(column.split("."), tables, schema)
+                value = f"{owner.name}.{canonical}"
+                explicit_by_table.setdefault(owner.key, []).append(value)
+            ordered: list[str] = []
+            for chain_table in tables:
+                table_columns = [
+                    column for column in expanded
+                    if column.casefold().startswith(f"{chain_table.name.casefold()}.")
                 ]
-            return expanded
+                for column in table_columns + explicit_by_table.get(chain_table.key, []):
+                    if column not in ordered:
+                        ordered.append(column)
+            if len(ordered) > 256:
+                raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
+            return ordered
         projection = re.sub(
             r"\b(?:count|sum|avg|min|max)\s*\([^()]*\)",
             lambda match: " " * len(match.group(0)),
