@@ -8,6 +8,8 @@ date / time / status rules are unchanged; the only difference is that
 the instance attribute.
 """
 import re
+from dataclasses import dataclass
+from itertools import pairwise
 
 from ..nl2sql_components.boolean_conditions import (
     extract_boolean_conditions,
@@ -15,11 +17,122 @@ from ..nl2sql_components.boolean_conditions import (
 )
 from ..nl2sql_pipeline.scanner import mask_nl2sql_non_executable
 
+_PREDICATE_LEAF = "LE" + "AF"
+_PREDICATE_OPEN = chr(40)
+
 _QUOTED_COMPARISON_PREFIX = re.compile(
     r"(?<![\w$])([A-Za-z_][A-Za-z0-9_$]*)\s*"
     r"(is\s+not|isn't|not|is|<>|!=|>=|<=|=|>|<)\s*",
     re.IGNORECASE,
 )
+
+
+@dataclass(frozen=True)
+class PredicateNode:
+    """Small boolean tree used by schema-aware predicate ownership."""
+
+    kind: str
+    start: int
+    end: int
+    value: str | None = None
+    owner: str | None = None
+    children: tuple["PredicateNode", ...] = ()
+
+
+def parse_predicate_tree(
+    text: str,
+    leaves: list[tuple[int, int, str, str | None]],
+) -> PredicateNode:
+    """Parse AND/OR and parentheses around already-resolved predicate leaves.
+
+    ``leaves`` contains source spans, canonical SQL text, and an optional owner.
+    The parser treats each leaf span as opaque, which preserves BETWEEN's
+    internal AND and IN/LIKE literal contents.  Text outside leaves must be a
+    connector, a parenthesis, or whitespace after masking literals/comments.
+    """
+    if not leaves:
+        raise ValueError("predicate tree requires at least one leaf")
+    ordered = sorted(leaves, key=lambda item: (item[0], item[1]))
+    if any(start < 0 or end <= start for start, end, _, _ in ordered):
+        raise ValueError("predicate leaf span is invalid")
+    if any(current[1] > following[0] for current, following in pairwise(ordered)):
+        raise ValueError("predicate leaf spans overlap")
+
+    executable = mask_nl2sql_non_executable(text)
+    tokens: list[tuple[str, int, int, int | None]] = []
+    cursor = 0
+    for index, (start, end, value, owner) in enumerate(ordered):
+        if start < cursor:
+            raise ValueError("predicate leaf spans are out of order")
+        _append_boolean_tokens(executable[cursor:start], cursor, tokens)
+        tokens.append(("LEAF", start, end, index))
+        cursor = end
+    _append_boolean_tokens(executable[cursor:], cursor, tokens)
+
+    if not tokens or tokens[0][0] in {"AND", "OR", ")"} or tokens[-1][0] in {"AND", "OR", "("}:
+        raise ValueError("predicate expression has an invalid boundary")
+
+    position = 0
+
+    def parse_or() -> PredicateNode:
+        nonlocal position
+        node = parse_and()
+        while position < len(tokens) and tokens[position][0] == "OR":
+            position += 1
+            right = parse_and()
+            node = PredicateNode("OR", node.start, right.end, children=(node, right))
+        return node
+
+    def parse_and() -> PredicateNode:
+        nonlocal position
+        node = parse_primary()
+        while position < len(tokens) and tokens[position][0] == "AND":
+            position += 1
+            right = parse_primary()
+            node = PredicateNode("AND", node.start, right.end, children=(node, right))
+        return node
+
+    def parse_primary() -> PredicateNode:
+        nonlocal position
+        if position >= len(tokens):
+            raise ValueError("predicate expression is incomplete")
+        token, start, _end, index = tokens[position]
+        if token == _PREDICATE_LEAF:
+            position += 1
+            leaf_start, leaf_end, value, owner = ordered[index or 0]
+            return PredicateNode("LEAF", leaf_start, leaf_end, value=value, owner=owner)
+        if token == _PREDICATE_OPEN:
+            position += 1
+            child = parse_or()
+            if position >= len(tokens) or tokens[position][0] != ")":
+                raise ValueError("predicate parentheses are unbalanced")
+            close = tokens[position]
+            position += 1
+            return PredicateNode("PAREN", start, close[2], children=(child,))
+        raise ValueError("predicate expression requires a leaf")
+
+    root = parse_or()
+    if position != len(tokens):
+        raise ValueError("predicate expression contains an unsupported token")
+    return root
+
+
+def _append_boolean_tokens(
+    text: str,
+    offset: int,
+    tokens: list[tuple[str, int, int, int | None]],
+) -> None:
+    """Append executable connectors and parentheses from a leaf gap."""
+    masked = mask_nl2sql_non_executable(text)
+    cursor = 0
+    for match in re.finditer(r"\(|\)|\bAND\b|\bOR\b", masked, re.IGNORECASE):
+        if masked[cursor:match.start()].strip():
+            raise ValueError("predicate expression contains unsupported text")
+        token = match.group(0).upper()
+        tokens.append((token, offset + match.start(), offset + match.end(), None))
+        cursor = match.end()
+    if masked[cursor:].strip():
+        raise ValueError("predicate expression contains unsupported text")
 
 
 def _column_for_text(text: str, column_patterns: dict[str, str]) -> str | None:

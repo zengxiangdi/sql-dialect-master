@@ -864,7 +864,7 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
             table_prefix = re.escape(table_name)
             if any(
                 re.match(
-                    rf"^\s*{table_prefix}\.[A-Za-z_][A-Za-z0-9_$]*\b",
+                    rf"^\s*\(*\s*{table_prefix}\.[A-Za-z_][A-Za-z0-9_$]*\b",
                     condition,
                     re.IGNORECASE,
                 ) is None
