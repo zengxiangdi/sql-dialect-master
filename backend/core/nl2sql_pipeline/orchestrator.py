@@ -2030,31 +2030,6 @@ class PipelineNL2SQLGenerator:
 
         source_segment = original[start:end]
 
-        def trim_parentheses(left: int, right: int) -> tuple[int, int]:
-            while left < right and source_segment[left].isspace():
-                left += 1
-            while left < right and source_segment[right - 1].isspace():
-                right -= 1
-            while (
-                left < right
-                and source_segment[right - 1] == ")"
-                and not re.search(r"\b(?:IN|NOT\s+IN)\b", source_segment[left:right], re.IGNORECASE)
-                and source_segment[left:right].count(")") > source_segment[left:right].count("(")
-            ):
-                right -= 1
-                while left < right and source_segment[right - 1].isspace():
-                    right -= 1
-            while left < right and source_segment[left] == "(":
-                left += 1
-                while left < right and source_segment[left].isspace():
-                    left += 1
-                if right <= left or source_segment[right - 1] != ")":
-                    break
-                right -= 1
-                while left < right and source_segment[right - 1].isspace():
-                    right -= 1
-            return left, right
-
         def trim_gap(left: int, right: int) -> tuple[int, int]:
             while left < right and source_segment[left].isspace():
                 left += 1
