@@ -1136,14 +1136,20 @@ def test_inner_chain_cross_owner_or_stays_in_where():
     assert "INNER JOIN" in result.sql
 
 
-@pytest.mark.parametrize("text", [
-    "show users.status left joined with orders left joined with shipments where users.status = 'active' or orders.status = 'paid'",
-    "show users.status left joined with orders left joined with shipments where users.status = 'active' and (orders.status = 'paid' or users.status = 'pending')",
+@pytest.mark.parametrize("text,expected", [
+    (
+        "show users.status left joined with orders left joined with shipments where users.status = 'active' or orders.status = 'paid'",
+        "WHERE (users.status = 'active' OR orders.status = 'paid')",
+    ),
+    (
+        "show users.status left joined with orders left joined with shipments where users.status = 'active' and (orders.status = 'paid' or users.status = 'pending')",
+        "WHERE users.status = 'active' AND (orders.status = 'paid' OR users.status = 'pending')",
+    ),
 ])
-def test_left_chain_cross_owner_or_fails_closed(text):
+def test_left_chain_cross_owner_or_stays_in_where(text, expected):
     result = generate(text, schema())
-    assert result.success is False
-    assert result.sql is None
+    assert result.success, result.explanation
+    assert expected in result.sql
 
 
 @pytest.mark.parametrize("text", [
@@ -1245,14 +1251,15 @@ def test_left_chain_same_owner_not_uses_where_and_on():
     "not (users.status = 'active' or orders.status = 'paid')",
     "not (users.status = 'active' and orders.status = 'paid')",
 ])
-def test_left_chain_cross_owner_not_fails_closed(predicate):
+def test_left_chain_cross_owner_not_stays_in_where(predicate):
     result = generate(
         "show users.status left joined with orders left joined with shipments where "
         + predicate,
         schema(),
     )
-    assert result.success is False
-    assert result.sql is None
+    assert result.success, result.explanation
+    assert "WHERE NOT (" in result.sql
+    assert "AND NOT (" not in result.sql
 
 
 def test_chain_not_between_in_like_and_leaf_operators():
