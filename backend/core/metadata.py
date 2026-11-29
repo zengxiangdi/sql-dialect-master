@@ -16,8 +16,8 @@ Design rules:
 from __future__ import annotations
 
 # ── Release version facts (sole source of truth) ────────────────────────
-PROJECT_VERSION = "1.18.0"
-API_VERSION = "1.18.0"
+PROJECT_VERSION = "1.19.0"
+API_VERSION = "1.19.0"
 # Frontend v2 architecture — independent of the product release version.
 FRONTEND_ARCHITECTURE_VERSION = 2
 
