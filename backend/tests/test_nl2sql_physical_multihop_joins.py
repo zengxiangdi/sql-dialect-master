@@ -1038,11 +1038,33 @@ def test_left_chain_distinct_and_limit_boundaries():
     assert limited.sql.endswith("LIMIT 2")
 
 
+def test_uniform_right_chain_is_normalized_to_reversed_left():
+    result = generate(
+        "show users.status right joined with orders right joined with shipments "
+        "where users.status = 'active' or orders.status = 'paid'",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert result.sql.startswith("-- Generated for POSTGRES\nSELECT users.status\nFROM shipments")
+    assert "LEFT JOIN orders" in result.sql
+    assert "LEFT JOIN users" in result.sql
+    assert "WHERE (users.status = 'active' OR orders.status = 'paid')" in result.sql
+
+
+def test_uniform_right_chain_rejects_aliases_and_mixed_kinds():
+    for text in (
+        "show users.status right joined with orders as o right joined with shipments as s",
+        "show users.status right joined with orders left joined with shipments",
+    ):
+        result = generate(text, schema())
+        assert result.success is False
+        assert result.sql is None
+
+
 def test_left_chain_rejects_mixed_kinds_and_unsupported_shapes():
     for text in [
         "show users.status left joined with orders joined with shipments",
         "show users.status left joined with orders right joined with shipments",
-        "show users.status right joined with orders right joined with shipments",
         "show users.status left joined with orders left joined with shipments left joined with products joined with archives",
         "show users.status AS u left joined with orders left joined with shipments",
         "users left joined with orders left joined with shipments",
