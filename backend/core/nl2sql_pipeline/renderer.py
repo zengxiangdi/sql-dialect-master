@@ -909,7 +909,11 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
         distinct_kw = "DISTINCT " if distinct else ""
         if aggregations:
             if group_by:
-                select_parts = group_by + aggregations
+                select_parts = (
+                    [*columns, *aggregations]
+                    if columns and columns != ["*"] and any(" AS " in column for column in columns)
+                    else group_by + aggregations
+                )
                 select_clause = ", ".join(select_parts)
             else:
                 select_clause = ", ".join(aggregations)
