@@ -1075,7 +1075,6 @@ def test_left_chain_rejects_mixed_kinds_and_unsupported_shapes():
         "show users.status left joined with orders joined with shipments",
         "show users.status left joined with orders right joined with shipments",
         "show users.status left joined with orders left joined with shipments left joined with products joined with archives",
-        "show users.status AS u left joined with orders left joined with shipments",
         "users left joined with orders left joined with shipments",
     ]:
         result = generate(text, schema())
@@ -1485,12 +1484,171 @@ def test_direct_one_edge_alias_routing():
 def test_direct_one_edge_alias_mixed_and_column_alias_fail():
     for text in (
         "show users.status joined with orders as o where orders.status = 'paid'",
-        "show users.status as s joined with orders as o",
         "show users.status joined with orders as o on orders.id = users.id",
     ):
         result = generate(text, schema())
         assert result.success is False
         assert result.sql is None
+
+
+def test_schema_column_aliases_render_for_base_and_joined_columns():
+    base = generate(
+        "show users.status as user_status joined with orders as o",
+        schema(),
+    )
+    assert base.success, base.explanation
+    assert "SELECT users.status AS user_status" in base.sql
+
+    joined = generate(
+        "show o.status as order_status joined with orders as o",
+        schema(),
+    )
+    assert joined.success, joined.explanation
+    assert "SELECT o.status AS order_status" in joined.sql
+
+
+def test_schema_column_aliases_support_base_from_alias_and_multiple_outputs():
+    result = generate(
+        "show u.status as user_status and o.status as order_status "
+        "from users as u joined with orders as o",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "SELECT u.status AS user_status, o.status AS order_status" in result.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status as user_status and users.id as USER_STATUS joined with orders as o",
+    "show users.status as select joined with orders as o",
+    "show users.status as o joined with orders as o",
+    "show users.unknown as user_status joined with orders as o",
+    "show users.* as user_status joined with orders as o",
+    "show users.status joined with orders as o where user_status = 'active'",
+    "show users.status as user_status joined with orders as o group by user_status",
+    "show users.status as user_status joined with orders as o order by user_status",
+])
+def test_schema_column_aliases_fail_closed_at_invalid_boundaries(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_schema_column_aliases_preserve_distinct_and_aggregate_alias_regression():
+    result = generate(
+        "show distinct users.status as user_status joined with orders as o",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "SELECT DISTINCT users.status AS user_status" in result.sql
+
+    aggregate = generate(
+        "show users.status and sum(o.id) joined with orders as o group by users.status",
+        schema(),
+    )
+    assert aggregate.success, aggregate.explanation
+    assert "SUM(o.id)" in aggregate.sql
+
+
+def test_schema_column_alias_group_consistency_and_wildcard():
+    grouped = generate(
+        "show users.status as user_status and count joined with orders as o "
+        "group by users.status",
+        schema(),
+    )
+    assert grouped.success, grouped.explanation
+    assert "SELECT users.status AS user_status, COUNT(*) AS count" in grouped.sql
+    assert "GROUP BY users.status" in grouped.sql
+
+    wildcard = generate(
+        "show users.* and o.status as order_status joined with orders as o",
+        schema(),
+    )
+    assert wildcard.success, wildcard.explanation
+    assert "o.status AS order_status" in wildcard.sql
+
+    deduped = generate(
+        "show users.* and users.status as current_status joined with orders as o",
+        schema(),
+    )
+    assert deduped.success, deduped.explanation
+    assert "users.status AS current_status" in deduped.sql
+    assert deduped.sql.count("users.status") == 1
+
+
+def test_schema_column_alias_direct_and_right_join():
+    direct = generate(
+        "show users.status as user_status joined with orders as o",
+        schema(),
+    )
+    assert direct.success, direct.explanation
+    assert "SELECT users.status AS user_status" in direct.sql
+
+    right = generate(
+        "show users.status as user_status right joined with orders as o",
+        schema(),
+    )
+    assert right.success, right.explanation
+    assert "SELECT users.status AS user_status" in right.sql
+    assert "FROM orders AS o" in right.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status as status and sum(status) joined with orders as o group by users.status",
+    "show users.status as status joined with orders as o where status = 'active'",
+])
+def test_schema_column_alias_aggregate_or_same_name_reference_fails(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_schema_column_alias_runtime_sqlite():
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        "CREATE TABLE users(tenant_id INTEGER,id INTEGER,status TEXT);"
+        "CREATE TABLE orders(tenant_id INTEGER,id INTEGER,user_id INTEGER,status TEXT);"
+        "INSERT INTO users VALUES (1,1,'active'),(1,2,'disabled');"
+        "INSERT INTO orders VALUES (1,10,1,'paid'),(1,11,2,'paid');"
+    )
+    result = generate(
+        "show users.status as user_status joined with orders as o",
+        schema(),
+    )
+    assert result.success, result.explanation
+    rows = connection.execute(result.sql).fetchall()
+    assert rows == [("active",), ("disabled",)]
+    assert connection.execute(result.sql).description[0][0] == "user_status"
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status as user_status",
+    "show users.status as s",
+])
+def test_schema_column_alias_requires_physical_chain(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize("text", [
+    "show users.status as user_status",
+    "show users.status as user_status joined with orders as o",
+])
+def test_no_schema_column_alias_fails_closed(text):
+    result = generate(text)
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_schema_column_alias_parseability(dialect):
+    result = generate(
+        "show users.status as user_status joined with orders as o",
+        schema(),
+        dialect,
+    )
+    assert result.success, result.explanation
+    assert sqlglot.parse_one(result.sql, read=dialect) is not None
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)

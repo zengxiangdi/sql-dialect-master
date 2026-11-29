@@ -532,6 +532,25 @@ class PipelineNL2SQLGenerator:
                 evidence=GenerationEvidence(),
             )
 
+        if re.search(
+            r"\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*\s+"
+            r"as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            mask_nl2sql_non_executable(text),
+            re.IGNORECASE,
+        ):
+            return NL2SQLResult(
+                success=False,
+                input_text=text,
+                dialect=dialect,
+                explanation=(
+                    "Projection column aliases require schema-aware resolution; "
+                    "provide a schema so aliases are preserved."
+                ),
+                confidence=0.0,
+                suggestions=["Provide schema metadata for projection aliases."],
+                evidence=GenerationEvidence(),
+            )
+
         boolean_conditions = extract_boolean_conditions(text)
         has_explicit_null_predicate = any(
             keyword in text_lower
@@ -2247,6 +2266,7 @@ class PipelineNL2SQLGenerator:
         joins: list[dict], column_hints: list[str] | None,
     ) -> list[str]:
         tables = self._schema_chain_tables(table, joins, schema)
+        column_aliases = self._schema_projection_column_aliases(text, tables, schema, joins)
         if column_hints:
             columns: list[str] = []
             for hint in column_hints:
@@ -2262,6 +2282,12 @@ class PipelineNL2SQLGenerator:
         )
         if boundary is not None:
             projection = projection[:boundary.start()]
+        projection = re.sub(
+            r"\bfrom\s+[A-Za-z_][A-Za-z0-9_$.]*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            " ",
+            projection,
+            flags=re.IGNORECASE,
+        )
         wildcard_tables: list[SchemaTableContext] = []
         wildcard_all = bool(re.search(
             r"\b(?:all(?:\s+columns)?)\b|(?<![\w$.])\*(?![\w$])",
@@ -2356,7 +2382,7 @@ class PipelineNL2SQLGenerator:
                         ordered.append(column)
             if len(ordered) > 256:
                 raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
-            return ordered
+            return self._schema_apply_projection_aliases(ordered, column_aliases)
         projection = re.sub(
             r"\b(?:count|sum|avg|min|max)\s*\([^()]*\)",
             lambda match: " " * len(match.group(0)),
@@ -2404,7 +2430,96 @@ class PipelineNL2SQLGenerator:
                 if projection_column is None:
                     raise SchemaValidationError("physical chain projection column is outside schema")
                 deduped.append(f"{projection_owner.name}.{projection_column}")
-        return deduped or ["*"]
+        return self._schema_apply_projection_aliases(deduped or ["*"], column_aliases)
+
+    @staticmethod
+    def _schema_projection_column_aliases(
+        text: str,
+        tables: tuple[SchemaTableContext, ...],
+        schema: SchemaContext,
+        joins: list[dict],
+    ) -> dict[str, str]:
+        projection = PipelineNL2SQLGenerator._schema_projection_text(
+            mask_nl2sql_non_executable(text)
+        )
+        projection = re.split(
+            r"\b(?:(?:left|right|inner)\s+)?joined\s+with\b",
+            projection,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        projection = re.sub(
+            r"\bfrom\s+[A-Za-z_][A-Za-z0-9_$.]*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            " ",
+            projection,
+            flags=re.IGNORECASE,
+        )
+        aliases: dict[str, str] = {}
+        seen_aliases: set[str] = set()
+        reserved = {"select", "from", "where", "group", "order", "by", "and", "or"}
+        table_names = {table.name.casefold() for table in tables}
+        table_aliases = {
+            str(join.get("alias")).casefold()
+            for join in joins
+            if join.get("alias")
+        }
+        if re.search(
+            r"\b[A-Za-z_][A-Za-z0-9_$]*\.\*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            projection,
+            re.IGNORECASE,
+        ):
+            raise SchemaValidationError("wildcard column alias is unsupported")
+        for match in re.finditer(
+            r"\b([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s+as\s+([A-Za-z_][A-Za-z0-9_$]*)\b",
+            projection,
+            re.IGNORECASE,
+        ):
+            raw_column, alias = match.groups()
+            if alias.casefold() in reserved or alias.casefold() in table_names or alias.casefold() in table_aliases:
+                raise SchemaValidationError("projection column alias is reserved or collides")
+            owner, canonical = PipelineNL2SQLGenerator._schema_chain_resolve_column(
+                raw_column.split("."), tables, schema,
+            )
+            alias_key = alias.casefold()
+            if alias_key in seen_aliases:
+                raise SchemaValidationError("projection column alias is duplicated")
+            seen_aliases.add(alias_key)
+            aliases[f"{owner.key}.{canonical.casefold()}"] = alias
+        executable = mask_nl2sql_non_executable(text)
+        clause_tail = re.search(
+            r"\b(?:where|whose|group(?:ed)?\s+by|order(?:ed)?\s+by|sort(?:ed)?\s+by)\b.*",
+            executable,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if clause_tail is not None:
+            for alias in aliases.values():
+                if re.search(rf"\b{re.escape(alias)}\b", clause_tail.group(0), re.IGNORECASE):
+                    raise SchemaValidationError(
+                        "projection column aliases are only allowed in SELECT output"
+                    )
+        for alias in aliases.values():
+            if re.search(
+                rf"\b(?:count|sum|avg|min|max)\s*\(\s*"
+                rf"(?:[A-Za-z_][A-Za-z0-9_$]*\.)?{re.escape(alias)}\s*\)",
+                executable,
+                re.IGNORECASE,
+            ):
+                raise SchemaValidationError(
+                    "projection column aliases cannot be aggregate arguments"
+                )
+        return aliases
+
+    @staticmethod
+    def _schema_apply_projection_aliases(columns: list[str], aliases: dict[str, str]) -> list[str]:
+        rendered: list[str] = []
+        for column in columns:
+            if column == "*":
+                rendered.append(column)
+                continue
+            parts = column.split(".")
+            alias = aliases.get(f"{parts[0].casefold()}.{parts[1].casefold()}") if len(parts) == 2 else None
+            rendered.append(f"{column} AS {alias}" if alias else column)
+        return rendered
 
     def _schema_resolve_chain_explicit_columns(
         self,
@@ -2415,7 +2530,12 @@ class PipelineNL2SQLGenerator:
         refs: list[tuple[int, str]] = []
         for match in re.finditer(
             r"(?<![\w$])([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)(?![\w$])",
-            mask_nl2sql_non_executable(projection),
+            re.sub(
+                r"\bAS\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+                " ",
+                mask_nl2sql_non_executable(projection),
+                flags=re.IGNORECASE,
+            ),
         ):
             raw = match.group(1)
             if raw.casefold() in {"show", "select", "and", "from", "all", "columns", "distinct", "unique"}:
@@ -2541,6 +2661,12 @@ class PipelineNL2SQLGenerator:
         if original_match is None:
             raise SchemaValidationError("whose predicate is not executable")
         match = original_match
+        if re.search(
+            r"\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            text[:match.start()],
+            re.IGNORECASE,
+        ):
+            raise SchemaValidationError("column aliases are unsupported for direct joins")
 
         raw_column, raw_operator = match.groups()
         position = match.end()
@@ -2939,6 +3065,8 @@ class PipelineNL2SQLGenerator:
             raise SchemaValidationError("joined-with grouping is unsupported")
 
         kind = (match.group(1) or "inner").upper()
+        if re.search(r"\b(?:show|select)\b[^\n]*\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b", text[:match.start()], re.IGNORECASE):
+            raise SchemaValidationError("column aliases are unsupported for direct joins")
         target_name = match.group(2)
         target_candidates = schema.table_candidates(target_name)
         if len(target_candidates) != 1:
@@ -3357,18 +3485,40 @@ class PipelineNL2SQLGenerator:
             if base_alias_match is not None
             else before
         )
-        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", before_without_base_alias, re.IGNORECASE):
+        projection_alias_text = re.sub(
+            r"\b([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            r"\1",
+            before_without_base_alias,
+            flags=re.IGNORECASE,
+        )
+        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", projection_alias_text, re.IGNORECASE):
             raise SchemaValidationError("physical chain column aliases are unsupported")
-        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable[tail_start:], re.IGNORECASE):
-            raise SchemaValidationError("physical chain column aliases are unsupported")
+        if re.search(r"\b(?:where|whose|group(?:ed)?\s+by|order(?:ed)?\s+by)\b[^\n]*\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable[tail_start:], re.IGNORECASE):
+            raise SchemaValidationError("column aliases are only allowed in projection")
         names = [
             match.group(2) for match in edge_matches
         ]
         edge_aliases = [
             match.group(3) for match in edge_matches
         ]
+        alias_projection_mentions = False
         if not before_mentions:
-            raise SchemaValidationError("physical join chain has no base")
+            alias_mentions = {
+                match.group(1).casefold()
+                for match in re.finditer(
+                    r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b",
+                    before,
+                )
+            }
+            alias_tables = [
+                schema.table_candidates(name)
+                for name, alias in zip(names, edge_aliases, strict=True)
+                if isinstance(alias, str) and alias.casefold() in alias_mentions
+            ]
+            before_mentions = [candidates[0] for candidates in alias_tables if len(candidates) == 1]
+            alias_projection_mentions = bool(before_mentions)
+            if not before_mentions:
+                raise SchemaValidationError("physical join chain has no base")
         chain_name_keys = {name.casefold() for name in names}
         if len(before_mentions) > 1:
             wildcard_base_syntax = re.search(
@@ -3384,7 +3534,7 @@ class PipelineNL2SQLGenerator:
                     continue
                 if re.search(rf"\b{re.escape(mention.name)}\.", before, re.IGNORECASE) is None:
                     raise SchemaValidationError("physical chain base mentions are not qualified")
-        explicit_bases = [mention for mention in before_mentions if mention.key not in chain_name_keys]
+        explicit_bases = [] if alias_projection_mentions else [mention for mention in before_mentions if mention.key not in chain_name_keys]
         if len(explicit_bases) > 1:
             raise SchemaValidationError("physical chain base is ambiguous")
         if explicit_bases:
@@ -3396,6 +3546,16 @@ class PipelineNL2SQLGenerator:
                 if candidate.key not in chain_name_keys
                 and len(schema.relationship_candidates(candidate.name, names[0])) == 1
             ]
+            if alias_projection_mentions:
+                predecessors = [candidate for candidate in predecessors if candidate.key != before_mentions[0].key]
+                predecessors = [
+                    candidate for candidate in predecessors
+                    if any(
+                        edge.from_table.casefold() == candidate.key
+                        and edge.to_table.casefold() == names[0].casefold()
+                        for edge in schema.relationships
+                    )
+                ]
             if len(predecessors) != 1:
                 raise SchemaValidationError("physical chain base is ambiguous")
             base = predecessors[0]
@@ -3764,6 +3924,15 @@ class PipelineNL2SQLGenerator:
             if joined_on_resolution is None and physical_chain_resolution is None:
                 joined_with_resolution = self._schema_resolve_joined_with(
                     text, table_hint, schema
+                )
+            if physical_chain_resolution is None and re.search(
+                r"\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*\s+"
+                r"as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+                executable_text,
+                re.IGNORECASE,
+            ):
+                raise SchemaValidationError(
+                    "projection column aliases require physical-chain ownership"
                 )
             multihop_unique_resolution = None
             if (
@@ -4160,7 +4329,8 @@ class PipelineNL2SQLGenerator:
                         raise SchemaValidationError("physical chain group column is ambiguous")
                 group_by = [column if "." in column else f"{table_context.name}.{column}" for column in group_by]
                 projected_non_aggregate = [
-                    column for column in projection_columns
+                    column.split(" AS ", 1)[0].strip()
+                    for column in projection_columns
                     if not re.search(r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", column, re.IGNORECASE)
                 ]
                 if group_by and projection_columns != ["*"] and any(
