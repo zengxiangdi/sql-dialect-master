@@ -3344,9 +3344,7 @@ class PipelineNL2SQLGenerator:
         if len(set(edge_kinds)) != 1:
             raise SchemaValidationError("physical join chain kinds must be uniform")
         chain_kind = edge_kinds[0]
-        if chain_kind == "RIGHT":
-            raise SchemaValidationError("multi-hop RIGHT physical chains are unsupported")
-        if chain_kind not in {"INNER", "LEFT"}:
+        if chain_kind not in {"INNER", "LEFT", "RIGHT"}:
             raise SchemaValidationError("physical join chain kind is unsupported")
         if chain_kind == "INNER" and any(match.group(1) for match in edge_matches):
             raise SchemaValidationError("explicit INNER physical chain syntax is unsupported")
@@ -3405,6 +3403,8 @@ class PipelineNL2SQLGenerator:
             raise SchemaValidationError("LEFT physical chain requires an explicit base table")
         names.insert(0, base.name)
         aliases: list[str | None] = [None, *edge_aliases]
+        if chain_kind == "RIGHT" and any(alias is not None for alias in aliases):
+            raise SchemaValidationError("multi-hop RIGHT chains do not support aliases")
         used_aliases: set[str] = set()
         chain_table_keys = {name.casefold() for name in names}
         reserved_aliases = {
@@ -3480,24 +3480,29 @@ class PipelineNL2SQLGenerator:
         joins: list[dict] = []
         from itertools import pairwise
 
-        for index, (left, right) in enumerate(pairwise(tables), start=1):
+        normalized_tables = list(reversed(tables)) if chain_kind == "RIGHT" else tables
+        normalized_aliases = (
+            [None, *reversed(edge_aliases)] if chain_kind == "RIGHT" else aliases
+        )
+        normalized_join_kind = "LEFT" if chain_kind == "RIGHT" else chain_kind
+        for index, (left, right) in enumerate(pairwise(normalized_tables), start=1):
             edges = schema.relationship_candidates(left.name, right.name)
             if len(edges) != 1:
                 raise SchemaValidationError("physical chain relationship is missing or ambiguous")
             join = {
-                "type": chain_kind,
+                "type": normalized_join_kind,
                 "table": right.name,
-                "subject": tables[0].name,
+                "subject": normalized_tables[0].name,
                 "condition": orient(edges[0], left, right),
                 "relational": False,
-                "join_spec": JoinSpec(kind=chain_kind, matched_text="joined with"),
+                "join_spec": JoinSpec(kind=normalized_join_kind, matched_text="joined with"),
             }
-            if aliases[index] is not None:
-                join["alias"] = aliases[index]
-            if chain_kind == "LEFT":
+            if normalized_aliases[index] is not None:
+                join["alias"] = normalized_aliases[index]
+            if normalized_join_kind == "LEFT" and chain_kind != "RIGHT":
                 join["on_conditions"] = []
             joins.append(join)
-        return tables[0], joins, (match_start, match_end)
+        return normalized_tables[0], joins, (match_start, match_end)
 
     def _schema_resolve_path_whose(
         self,
