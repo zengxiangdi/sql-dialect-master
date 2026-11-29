@@ -1455,6 +1455,55 @@ def test_joined_table_aliases_all_dialects():
         assert sqlglot.parse_one(result.sql, read=dialect) is not None
 
 
+def test_direct_one_edge_alias_routing():
+    inner = generate(
+        "show users.status joined with orders as o where o.status = 'paid'",
+        schema(),
+    )
+    assert inner.success, inner.explanation
+    assert "INNER JOIN orders AS o" in inner.sql
+    assert "users.tenant_id = o.tenant_id" in inner.sql
+    assert "WHERE o.status = 'paid'" in inner.sql
+
+    left = generate(
+        "show users.status left joined with orders as o where o.status = 'paid'",
+        schema(),
+    )
+    assert left.success, left.explanation
+    assert "LEFT JOIN orders AS o" in left.sql
+    assert "AND o.status = 'paid'" in left.sql
+
+    grouped = generate(
+        "show users.status and o.status and count joined with orders as o "
+        "group by users.status, o.status",
+        schema(),
+    )
+    assert grouped.success, grouped.explanation
+    assert "GROUP BY users.status, o.status" in grouped.sql
+
+
+def test_direct_one_edge_alias_mixed_and_column_alias_fail():
+    for text in (
+        "show users.status joined with orders as o where orders.status = 'paid'",
+        "show users.status as s joined with orders as o",
+        "show users.status joined with orders as o on orders.id = users.id",
+    ):
+        result = generate(text, schema())
+        assert result.success is False
+        assert result.sql is None
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_direct_one_edge_alias_parseability(dialect):
+    result = generate(
+        "show users.status joined with orders as o where o.status = 'paid'",
+        schema(),
+        dialect,
+    )
+    assert result.success, result.explanation
+    assert sqlglot.parse_one(result.sql, read=dialect) is not None
+
+
 def test_physical_chain_or_words_in_literals_and_comments_are_ignored():
     result = generate(
         "show users.status left joined with orders left joined with shipments "

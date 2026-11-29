@@ -3431,7 +3431,9 @@ class PipelineNL2SQLGenerator:
         if any(mention.key not in chain_name_keys for mention in before_mentions):
             raise SchemaValidationError("physical chain projection references an extra table")
         tail = executable[match_end:]
-        if re.search(r"\bjoined\s+on\b", tail, re.IGNORECASE):
+        if re.search(r"\bjoined\s+on\b", tail, re.IGNORECASE) or re.match(
+            r"\s*(?:on|using)\b", tail, re.IGNORECASE,
+        ):
             raise SchemaValidationError("physical join chain is too long or mixed")
         tail_mentions = self._schema_table_mentions(tail, schema)
         chain_keys = set(names)
