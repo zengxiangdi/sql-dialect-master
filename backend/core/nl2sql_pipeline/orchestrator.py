@@ -2192,8 +2192,6 @@ class PipelineNL2SQLGenerator:
                 return f"({rendered})"
             return rendered
 
-        allow_cross_owner = not any("on_conditions" in join for join in joins)
-
         def groups(node) -> list[tuple[str, str]]:
             if node.kind == "AND":
                 result: list[tuple[str, str]] = []
@@ -2201,9 +2199,7 @@ class PipelineNL2SQLGenerator:
                     result.extend(groups(child))
                 return result
             owner_set = owners(node)
-            if not allow_cross_owner and len(owner_set) != 1:
-                raise SchemaValidationError("physical chain OR crosses predicate owners")
-            return [("" if allow_cross_owner and len(owner_set) != 1 else next(iter(owner_set)), serialize(node))]
+            return [("" if len(owner_set) != 1 else next(iter(owner_set)), serialize(node))]
 
         return [condition for _, condition in groups(tree)]
 
@@ -4062,10 +4058,16 @@ class PipelineNL2SQLGenerator:
                                 executable_condition,
                             )
                         }
-                        if len(condition_owners) != 1:
+                        if not condition_owners:
                             raise SchemaValidationError(
-                                "LEFT physical chain condition owner is unresolved or crosses tables"
+                                "LEFT physical chain condition owner is unresolved"
                             )
+                        if len(condition_owners) != 1:
+                            # A cross-owner boolean expression cannot be split
+                            # across ON/WHERE without changing its meaning.
+                            # Keep it whole as a post-join WHERE predicate.
+                            base_conditions.append(condition)
+                            continue
                         owner_table = table_by_key.get(next(iter(condition_owners)))
                         if owner_table is None:
                             raise SchemaValidationError(
