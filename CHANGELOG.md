@@ -2,6 +2,39 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.18.0] - 2026-11-29
+
+### New
+
+- Added base table aliases through explicit `FROM <table> AS <alias>` for
+  physical chains, including alias projection, filters, grouping, ordering,
+  aggregates, and wildcard expansion.
+- Added aliases to multi-hop RIGHT chains after normalization to reversed LEFT.
+- Added direct one-edge aliases for INNER, LEFT, and RIGHT `joined with`
+  clauses, with the same alias ownership and schema finalize behavior.
+
+### Fixed
+
+- Removed an unused predicate resolver helper that kept a CodeQL
+  `py/unused-local-variable` alert open.
+- Kept mixed canonical/alias qualifiers, base/column alias collisions, reserved
+  aliases, and `joined with ... on ...` fail closed.
+
+### Quality
+
+- Full suite: 5428 passed, 38 skipped in the local audit environment.
+- Coverage: 92.75%; all 8 guarded modules meet the 90% gate.
+- Ruff, mypy, Bandit, strict deprecation warnings, README and release
+  consistency checks pass.
+- Code scanning: 0 open alerts.
+
+### Notes
+
+- Column aliases, `joined on` aliases, complex expressions, and subqueries
+  remain explicit unsupported boundaries.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.17.0] - 2026-11-29
 
 ### New
