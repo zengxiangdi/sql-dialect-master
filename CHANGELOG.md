@@ -2,6 +2,51 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.17.0] - 2026-11-29
+
+### New
+
+- Added same-owner OR and parentheses predicate ownership, including
+  cross-owner OR for INNER chains and cross-owner LEFT predicates placed as
+  whole WHERE expressions.
+- Added standalone NOT, nested NOT, NOT groups, and scalar NOT BETWEEN while
+  preserving NOT IN, NOT LIKE, IS NOT NULL, natural-language status negation,
+  and NOT EXISTS behavior.
+- Added deterministic multi-hop wildcard expansion for `show all`,
+  `show all columns`, `show *`, and `table.*`, with a 256-column cap and
+  explicit qualified columns.
+- Added joined-table aliases for physical chains, including alias
+  projection/filter/group/order/aggregate and alias wildcard handling.
+- Normalized uniform multi-hop RIGHT chains into reversed LEFT chains with
+  top-level WHERE filter semantics.
+- Kept filter columns out of projections and preserved schema-aware ordinary
+  NOT behavior.
+
+### Fixed
+
+- Preserved OR/LIKE patterns and BETWEEN bounds exactly; no implicit wildcard
+  injection.
+- Kept JOIN ON owner checks recursive across NOT and OR groups.
+- Kept no-schema unary NOT/NOT BETWEEN/NOT LIKE fail closed instead of
+  dropping negation.
+- Kept projection/group consistency, count ordering, and canonical
+  qualified output.
+
+### Quality
+
+- Full suite: 5407 passed, 38 skipped in the local audit environment.
+- Coverage: 92.53%; all 8 guarded modules meet the 90% gate.
+- Ruff, mypy, Bandit, strict deprecation warnings, and README/release
+  consistency checks pass.
+
+### Notes
+
+- Base aliases, RIGHT aliases, direct one-edge/column aliases, complex
+  expressions, subqueries, and no-schema NOT beyond IS NOT NULL/status
+  negation remain explicit unsupported boundaries.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.16.0] - 2026-11-28
 
 ### New
