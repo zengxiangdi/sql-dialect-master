@@ -2212,11 +2212,23 @@ class PipelineNL2SQLGenerator:
         table: SchemaTableContext, joins: list[dict], schema: SchemaContext,
     ) -> tuple[SchemaTableContext, ...]:
         tables = [table]
+        seen_canonical = {table.key}
         for join in joins:
             candidates = schema.table_candidates(join.get("table", ""))
-            if len(candidates) != 1 or candidates[0].key in {item.key for item in tables}:
+            if len(candidates) != 1 or candidates[0].key in seen_canonical:
                 raise SchemaValidationError("physical chain table is not unique")
-            tables.append(candidates[0])
+            seen_canonical.add(candidates[0].key)
+            canonical = candidates[0]
+            alias = join.get("alias")
+            if isinstance(alias, str) and alias:
+                tables.append(SchemaTableContext(
+                    name=alias,
+                    columns=canonical.columns,
+                    has_column_metadata=canonical.has_column_metadata,
+                    primary_key=canonical.primary_key,
+                ))
+            else:
+                tables.append(canonical)
         return tuple(tables)
 
     @staticmethod
@@ -2224,10 +2236,20 @@ class PipelineNL2SQLGenerator:
         parts: list[str], tables: tuple[SchemaTableContext, ...], schema: SchemaContext,
     ) -> tuple[SchemaTableContext, str]:
         if len(parts) > 1:
-            candidates = schema.table_candidates(".".join(parts[:-1]))
-            if len(candidates) != 1 or candidates[0].key not in {table.key for table in tables}:
-                raise SchemaValidationError("physical chain column table is outside the chain")
-            owner_candidates: tuple[SchemaTableContext, ...] = (candidates[0],)
+            qualifier = ".".join(parts[:-1]).casefold()
+            # Alias contexts are the second-and-later sources and are
+            # identified by their rendered name, not a schema lookup.
+            owner_candidates = tuple(
+                table for table in tables if table.name.casefold() == qualifier
+            )
+            if len(owner_candidates) != 1:
+                candidates = schema.table_candidates(".".join(parts[:-1]))
+                if (
+                    len(candidates) != 1
+                    or candidates[0].key not in {table.key for table in tables}
+                ):
+                    raise SchemaValidationError("physical chain column table is outside the chain")
+                owner_candidates = (candidates[0],)
         else:
             owner_candidates = tuple(
                 table for table in tables if schema.canonical_column(table, parts[0]) is not None
@@ -2279,11 +2301,15 @@ class PipelineNL2SQLGenerator:
             if wildcard_all:
                 wildcard_tables = list(tables)
             for match in wildcard_matches:
-                candidates = schema.table_candidates(match.group(1))
-                if len(candidates) != 1 or candidates[0].key not in {item.key for item in tables}:
+                wildcard_name = match.group(1).casefold()
+                wildcard_table = next(
+                    (item for item in tables if item.name.casefold() == wildcard_name),
+                    None,
+                )
+                if wildcard_table is None:
                     raise SchemaValidationError("physical chain wildcard table is outside the chain")
-                if candidates[0].key not in {item.key for item in wildcard_tables}:
-                    wildcard_tables.append(candidates[0])
+                if wildcard_table.key not in {item.key for item in wildcard_tables}:
+                    wildcard_tables.append(wildcard_table)
             if not wildcard_tables:
                 raise SchemaValidationError("physical chain wildcard has no table")
             if any(not item.has_column_metadata or not item.columns for item in wildcard_tables):
@@ -2451,19 +2477,9 @@ class PipelineNL2SQLGenerator:
                 resolved.append(f"{function.upper()}(*)" + (f" AS {alias}" if alias else ""))
                 continue
             parts = raw_argument.split(".")
-            if len(parts) > 1:
-                owners = schema.table_candidates(".".join(parts[:-1]))
-                if len(owners) != 1 or owners[0].key not in {item.key for item in chain_tables}:
-                    raise SchemaValidationError("physical chain aggregate table is outside chain")
-                owner = owners[0]
-            else:
-                owners = tuple(item for item in chain_tables if schema.canonical_column(item, raw_argument) is not None)
-                if len(owners) != 1:
-                    raise SchemaValidationError("physical chain aggregate column is ambiguous")
-                owner = owners[0]
-            canonical = schema.canonical_column(owner, parts[-1])
-            if canonical is None:
-                raise SchemaValidationError("physical chain aggregate column is outside base schema")
+            owner, canonical = self._schema_chain_resolve_column(
+                parts, chain_tables, schema,
+            )
             resolved.append(f"{function.upper()}({owner.name}.{canonical})" + (f" AS {alias}" if alias else ""))
         return resolved
 
@@ -3296,7 +3312,8 @@ class PipelineNL2SQLGenerator:
         executable = mask_nl2sql_non_executable(text)
         edge_pattern = re.compile(
             r"\b(?:(left|right|inner)\s+)?joined\s+with\s+"
-            r"([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\b",
+            r"([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\b"
+            r"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_$]*))?",
             re.IGNORECASE,
         )
         first_edge = edge_pattern.search(executable)
@@ -3306,6 +3323,7 @@ class PipelineNL2SQLGenerator:
         edge_text = (
             r"\b(?:(left|right|inner)\s+)?joined\s+with\s+"
             r"([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\b"
+            r"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_$]*))?"
         )
         chain_match = re.match(
             rf"({edge_text}(?:\s+{edge_text}){{1,2}})",
@@ -3339,10 +3357,17 @@ class PipelineNL2SQLGenerator:
         before_mentions = self._schema_table_mentions(before, schema)
         if re.search(r"\b(?:full|outer|natural|cross|semi|anti|lateral)\b", executable, re.IGNORECASE):
             raise SchemaValidationError("only INNER physical join chains are supported")
-        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable, re.IGNORECASE):
-            raise SchemaValidationError("physical join chain aliases are unsupported")
+        # Only joined-table aliases are supported in this batch.  Base and
+        # column aliases are rejected before alias normalization.
+        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", before, re.IGNORECASE):
+            raise SchemaValidationError("physical chain base or column aliases are unsupported")
+        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable[tail_start:], re.IGNORECASE):
+            raise SchemaValidationError("physical chain column aliases are unsupported")
         names = [
             match.group(2) for match in edge_matches
+        ]
+        edge_aliases = [
+            match.group(3) for match in edge_matches
         ]
         if not before_mentions:
             raise SchemaValidationError("physical join chain has no base")
@@ -3379,6 +3404,25 @@ class PipelineNL2SQLGenerator:
         else:
             raise SchemaValidationError("LEFT physical chain requires an explicit base table")
         names.insert(0, base.name)
+        aliases: list[str | None] = [None, *edge_aliases]
+        used_aliases: set[str] = set()
+        chain_table_keys = {name.casefold() for name in names}
+        reserved_aliases = {
+            "select", "from", "where", "group", "order", "having", "limit",
+            "join", "left", "right", "inner", "outer", "on", "as", "and", "or",
+            "not", "in", "between", "like", "is", "null", "true", "false",
+        }
+        for alias in aliases[1:]:
+            if alias is None:
+                continue
+            alias_key = alias.casefold()
+            if alias_key in reserved_aliases:
+                raise SchemaValidationError("physical chain alias is a reserved keyword")
+            if alias_key in used_aliases:
+                raise SchemaValidationError("physical chain aliases must be unique")
+            if alias_key in chain_table_keys:
+                raise SchemaValidationError("physical chain alias collides with a table name")
+            used_aliases.add(alias_key)
         match_start = chain_start
         match_end = tail_start
         if not 3 <= len(names) <= 4:
@@ -3411,6 +3455,14 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("physical chain repeats a table")
             tables.append(table)
 
+        qualifiers = {
+            name.casefold(): (alias or name)
+            for name, alias in zip(names, aliases, strict=True)
+        }
+
+        def qualified_name(table: SchemaTableContext) -> str:
+            return qualifiers.get(table.key, table.name)
+
         def orient(edge, left, right):
             if edge.from_table.casefold() == left.key:
                 pairs = edge.column_pairs
@@ -3420,12 +3472,15 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("physical chain relationship misses composite source identity")
             if len(right.primary_key) > 1 and not {p[1].casefold() for p in pairs}.issuperset(c.casefold() for c in right.primary_key):
                 raise SchemaValidationError("physical chain relationship misses composite target identity")
-            return " AND ".join(f"{left.name}.{a} = {right.name}.{b}" for a, b in pairs)
+            return " AND ".join(
+                f"{qualified_name(left)}.{a} = {qualified_name(right)}.{b}"
+                for a, b in pairs
+            )
 
         joins: list[dict] = []
         from itertools import pairwise
 
-        for left, right in pairwise(tables):
+        for index, (left, right) in enumerate(pairwise(tables), start=1):
             edges = schema.relationship_candidates(left.name, right.name)
             if len(edges) != 1:
                 raise SchemaValidationError("physical chain relationship is missing or ambiguous")
@@ -3437,6 +3492,8 @@ class PipelineNL2SQLGenerator:
                 "relational": False,
                 "join_spec": JoinSpec(kind=chain_kind, matched_text="joined with"),
             }
+            if aliases[index] is not None:
+                join["alias"] = aliases[index]
             if chain_kind == "LEFT":
                 join["on_conditions"] = []
             joins.append(join)
@@ -3984,10 +4041,12 @@ class PipelineNL2SQLGenerator:
                 if joins and "on_conditions" in joins[0]:
                     chain_tables = self._schema_chain_tables(table_context, joins, schema)
                     table_by_key = {item.key: item for item in chain_tables}
-                    joins_by_key = {
-                        join["table"].casefold(): join
-                        for join in joins
-                    }
+                    joins_by_key = {}
+                    for join in joins:
+                        joins_by_key[join["table"].casefold()] = join
+                        alias = join.get("alias")
+                        if isinstance(alias, str) and alias:
+                            joins_by_key[alias.casefold()] = join
                     base_conditions: list[str] = []
                     for condition in conditions:
                         executable_condition = mask_nl2sql_non_executable(condition)
@@ -4010,12 +4069,12 @@ class PipelineNL2SQLGenerator:
                         if owner_table.key == table_context.key:
                             base_conditions.append(condition)
                             continue
-                        join = joins_by_key.get(owner_table.key)
-                        if join is None:
+                        owner_join = joins_by_key.get(owner_table.key)
+                        if owner_join is None:
                             raise SchemaValidationError(
                                 "LEFT physical chain condition join is unresolved"
                             )
-                        join["on_conditions"].append(condition)
+                        owner_join["on_conditions"].append(condition)
                     conditions = base_conditions
             parsed = self._parse_text(text_lower, text)
             parsed.update(analysis)

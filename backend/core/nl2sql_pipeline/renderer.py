@@ -861,6 +861,10 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
             ):
                 return _render_plan_failure("LEFT physical chain join entry is invalid")
             chain_tables.add(table_name.casefold())
+            alias = join.get("alias")
+            expected_owner = alias if isinstance(alias, str) and alias else str(table_name)
+            if alias:
+                chain_tables.add(str(alias).casefold())
             for condition in on_conditions:
                 executable_condition = mask_non_executable(condition)
                 owners = re.findall(
@@ -868,7 +872,7 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
                     executable_condition,
                 )
                 if not owners or any(
-                    owner.casefold() != table_name.casefold() for owner in owners
+                    owner.casefold() != expected_owner.casefold() for owner in owners
                 ):
                     return _render_plan_failure("LEFT physical chain ON condition owner is invalid")
 
@@ -988,7 +992,11 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
                 on_sql = join["condition"]
                 if on_conditions:
                     on_sql += " AND " + " AND ".join(on_conditions)
-                sql += f"\n{join_sql_kind(join)} JOIN {join['table']} ON {on_sql}"
+                join_target = join["table"]
+                join_alias = join.get("alias")
+                if isinstance(join_alias, str) and join_alias:
+                    join_target = f"{join_target} AS {join_alias}"
+                sql += f"\n{join_sql_kind(join)} JOIN {join_target} ON {on_sql}"
                 explanation_parts.append(f"关联: {join['table']}")
                 evidence.items.append(EvidenceItem(
                     EVIDENCE_JOIN_KNOWN,

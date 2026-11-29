@@ -1317,6 +1317,66 @@ def test_chain_not_predicates_parse_in_all_dialects(dialect):
     assert sqlglot.parse_one(result.sql, read=dialect) is not None
 
 
+def test_joined_table_aliases_render_and_qualify_predicates():
+    result = generate(
+        "show users.status left joined with orders as o left joined with shipments as s "
+        "where users.status = 'active' and o.status = 'paid' order by s.region",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "LEFT JOIN orders AS o" in result.sql
+    assert "LEFT JOIN shipments AS s" in result.sql
+    assert "users.id = o.user_id" in result.sql
+    assert "o.id = s.order_id" in result.sql
+    assert "o.status = 'paid'" in result.sql
+    assert "ORDER BY s.region ASC" in result.sql
+
+
+def test_joined_alias_projection_group_aggregate_and_wildcard():
+    result = generate(
+        "show users.status and o.status and count left joined with orders as o "
+        "left joined with shipments as s group by users.status, o.status",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "SELECT users.status, o.status, COUNT(*) AS count" in result.sql
+    assert "GROUP BY users.status, o.status" in result.sql
+
+    wildcard = generate(
+        "show users.status and o.* joined with orders as o joined with shipments as s",
+        schema(),
+    )
+    assert wildcard.success, wildcard.explanation
+    assert "o.id, o.status, o.tenant_id, o.user_id" in wildcard.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users as u joined with orders as o joined with shipments as s",
+    "show users.status joined with orders o joined with shipments s",
+    "show users.status as s joined with orders as o joined with shipments as s",
+    "show users.status joined with orders as users joined with shipments as s",
+    "show users.status joined with orders as o joined with shipments as o",
+    "show users.status joined with orders as select joined with shipments as s",
+    "show users.status joined with orders as o joined with shipments as s where orders.status = 'paid'",
+])
+def test_joined_alias_unsupported_forms_fail_closed(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_joined_table_aliases_all_dialects():
+    for dialect in DIALECTS:
+        result = generate(
+            "show users.status joined with orders as o joined with shipments as s "
+            "where o.status = 'paid'",
+            schema(),
+            dialect,
+        )
+        assert result.success, result.explanation
+        assert sqlglot.parse_one(result.sql, read=dialect) is not None
+
+
 def test_physical_chain_or_words_in_literals_and_comments_are_ignored():
     result = generate(
         "show users.status left joined with orders left joined with shipments "
