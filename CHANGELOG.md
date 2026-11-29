@@ -2,6 +2,43 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.19.0] - 2026-11-30
+
+### New
+
+- Added schema-aware projection column aliases for physical chains and direct
+  one-edge joins, including base/joined table aliases, multiple aliases,
+  DISTINCT, and wildcard + explicit alias combinations.
+- Column aliases remain output-only: WHERE/GROUP BY/ORDER BY and aggregate
+  arguments cannot reference them.
+- Group/projection consistency uses the underlying canonical column while the
+  SELECT list renders the requested alias.
+- Wildcard expansion remains deterministic and does not duplicate an explicitly
+  aliased underlying column.
+
+### Fixed
+
+- Kept no-schema column aliases and schema-aware non-chain column aliases fail
+  closed instead of silently dropping the alias.
+- Kept reserved/duplicate/table-alias-colliding aliases, wildcard aliases, and
+  alias references in clauses fail closed.
+- Preserved existing aggregate alias behavior.
+
+### Quality
+
+- Full suite: 5460 passed, 38 skipped in the local audit environment.
+- Coverage: 92.74%; all 8 guarded modules meet the 90% gate.
+- Ruff, mypy, Bandit, strict deprecation warnings, README and release
+  consistency checks pass.
+- Code scanning: 0 open alerts.
+
+### Notes
+
+- `joined on` aliases, complex expressions, and subqueries remain explicit
+  unsupported boundaries.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.18.0] - 2026-11-29
 
 ### New
