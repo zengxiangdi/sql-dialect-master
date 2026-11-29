@@ -504,6 +504,34 @@ class PipelineNL2SQLGenerator:
                 schema,
             )
 
+        # The legacy no-schema parser does not retain unary NOT or NOT
+        # BETWEEN/IN/LIKE operators; dropping them would change the predicate.
+        # Keep the no-schema path fail-closed instead of emitting wrong SQL.
+        no_schema_executable = mask_nl2sql_non_executable(text)
+        no_schema_negation = re.search(
+            r"(?<!\bis\s)\bnot\s*(?:\(\s*)?[A-Za-z_][A-Za-z0-9_$.]*\s*"
+            r"(?:=|!=|<>|>=|<=|>|<|\bin\b|\blike\b|\bbetween\b|\bis\b)",
+            no_schema_executable,
+            re.IGNORECASE,
+        ) or re.search(
+            r"\b[A-Za-z_][A-Za-z0-9_$.]*\s+not\s+(?:between|like)\b",
+            no_schema_executable,
+            re.IGNORECASE,
+        )
+        if no_schema_negation is not None:
+            return NL2SQLResult(
+                success=False,
+                input_text=text,
+                dialect=dialect,
+                explanation=(
+                    "NOT predicates require schema-aware resolution; "
+                    "provide a schema so negation is preserved."
+                ),
+                confidence=0.0,
+                suggestions=["Provide schema metadata for NOT predicates."],
+                evidence=GenerationEvidence(),
+            )
+
         boolean_conditions = extract_boolean_conditions(text)
         has_explicit_null_predicate = any(
             keyword in text_lower
@@ -1873,9 +1901,18 @@ class PipelineNL2SQLGenerator:
         if boundary is not None:
             end = start + boundary.start()
         boolean_text = executable[start:end]
-        if re.search(r"\bor\b", boolean_text, re.IGNORECASE) or (
-            re.search(r"[()]", boolean_text)
-            and re.search(r"\band\b|\bor\b", boolean_text, re.IGNORECASE)
+        unary_not = re.search(
+            r"(?<!\bis\s)\bnot\b(?!\s+(?:in|like|between)\b)",
+            boolean_text,
+            re.IGNORECASE,
+        )
+        if (
+            re.search(r"\bor\b", boolean_text, re.IGNORECASE)
+            or unary_not is not None
+            or (
+                re.search(r"[()]", boolean_text)
+                and re.search(r"\band\b|\bor\b", boolean_text, re.IGNORECASE)
+            )
         ):
             return self._schema_resolve_chain_boolean_conditions(
                 text, original, start, end, table, schema, joins,
@@ -1906,7 +1943,7 @@ class PipelineNL2SQLGenerator:
 
         lhs_pattern = re.compile(
             r"\s*([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s*"
-            r"(?:IS\s+NOT\b|ISN'T\b|IS\b|NOT\s+IN\b|IN\b|BETWEEN\b|NOT\s+LIKE\b|LIKE\b|!=|<>|>=|<=|=|>|<)",
+            r"(?:IS\s+NOT\b|ISN'T\b|IS\b|NOT\s+IN\b|NOT\s+BETWEEN\b|IN\b|BETWEEN\b|NOT\s+LIKE\b|LIKE\b|!=|<>|>=|<=|=|>|<)",
             re.IGNORECASE,
         )
         conditions: list[str] = []
@@ -1924,13 +1961,13 @@ class PipelineNL2SQLGenerator:
             if condition_lhs is None:
                 raise SchemaValidationError("physical chain WHERE segment cannot be mapped")
             operator_match = re.match(
-                r"\s*(IS\s+NOT|IS|NOT\s+IN|IN|BETWEEN|NOT\s+LIKE|LIKE|!=|<>|>=|<=|=|>|<)\s*",
+                r"\s*(IS\s+NOT|IS|NOT\s+IN|NOT\s+BETWEEN|IN|BETWEEN|NOT\s+LIKE|LIKE|!=|<>|>=|<=|=|>|<)\s*",
                 normalized_source[condition_lhs.end(1):], re.IGNORECASE,
             )
             if operator_match is None:
                 raise SchemaValidationError("physical chain WHERE operator is unsupported")
             operator = " ".join(operator_match.group(1).split()).upper()
-            if operator not in {"IN", "NOT IN", "BETWEEN", "LIKE", "NOT LIKE"}:
+            if operator not in {"IN", "NOT IN", "BETWEEN", "NOT BETWEEN", "LIKE", "NOT LIKE"}:
                 extracted = self._extract_conditions_enhanced(
                     text[start:end], original[start:end],
                 )
@@ -1951,7 +1988,7 @@ class PipelineNL2SQLGenerator:
             if operator in {"IN", "NOT IN"}:
                 if not rhs.startswith("(") or not rhs.endswith(")") or re.search(r"\bselect\b", rhs, re.IGNORECASE):
                     raise SchemaValidationError("physical chain IN requires scalar literals")
-            elif operator == "BETWEEN":
+            elif operator in {"BETWEEN", "NOT BETWEEN"}:
                 if not re.fullmatch(r".+\s+AND\s+.+", rhs, re.IGNORECASE | re.DOTALL) or re.search(r"[()]", rhs):
                     raise SchemaValidationError("physical chain BETWEEN requires scalar bounds")
             elif operator in {"LIKE", "NOT LIKE"}:
@@ -2023,10 +2060,22 @@ class PipelineNL2SQLGenerator:
                 left += 1
             while left < right and source_segment[right - 1].isspace():
                 right -= 1
-            while left < right and source_segment[left] == "(":
-                left += 1
-                while left < right and source_segment[left].isspace():
+            # Peel structural parentheses and unary NOT from the leaf so the
+            # predicate-tree tokenizer sees them as boolean syntax, not as
+            # part of the already-resolved leaf.
+            while left < right:
+                changed = False
+                while left < right and source_segment[left] == "(":
                     left += 1
+                    while left < right and source_segment[left].isspace():
+                        left += 1
+                    changed = True
+                unary = re.match(r"\bNOT\b\s*", source_segment[left:right], re.IGNORECASE)
+                if unary is not None:
+                    left += unary.end()
+                    changed = True
+                if not changed:
+                    break
             while (
                 left < right
                 and source_segment[right - 1] == ")"
@@ -2053,7 +2102,7 @@ class PipelineNL2SQLGenerator:
         chain_tables = self._schema_chain_tables(table, joins, schema)
         lhs_pattern = re.compile(
             r"\s*([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s*"
-            r"(?:IS\s+NOT\b|ISN'T\b|IS\b|NOT\s+IN\b|IN\b|BETWEEN\b|NOT\s+LIKE\b|LIKE\b|!=|<>|>=|<=|=|>|<)",
+            r"(?:IS\s+NOT\b|ISN'T\b|IS\b|NOT\s+IN\b|NOT\s+BETWEEN\b|IN\b|BETWEEN\b|NOT\s+LIKE\b|LIKE\b|!=|<>|>=|<=|=|>|<)",
             re.IGNORECASE,
         )
         leaves: list[tuple[int, int, str, str | None]] = []
@@ -2093,6 +2142,13 @@ class PipelineNL2SQLGenerator:
                     extracted = [
                         f"{lhs.group(1)} {'NOT IN' if operator_match.group(0).casefold().startswith('not') else 'IN'} {in_match.group(1)}"
                     ]
+            between_match = re.search(r"\b(NOT\s+BETWEEN|BETWEEN)\b", normalized, re.IGNORECASE)
+            if between_match is not None:
+                operator = "NOT BETWEEN" if between_match.group(1).casefold().startswith("not") else "BETWEEN"
+                rhs = leaf_text[between_match.end():].strip()
+                if not re.fullmatch(r".+\s+AND\s+.+", rhs, re.IGNORECASE | re.DOTALL) or re.search(r"[()]", rhs):
+                    raise SchemaValidationError("physical chain BETWEEN requires scalar bounds")
+                extracted = [f"{lhs.group(1)} {operator} {rhs}"]
             if extracted and len(extracted) == 1:
                 extracted[0] = extracted[0].replace("IN (''", "IN ('", 1)
             if extracted and len(extracted) == 1 and extracted[0].startswith("(") and extracted[0].endswith(")"):
@@ -2128,10 +2184,15 @@ class PipelineNL2SQLGenerator:
             if node.kind == "PAREN":
                 child = serialize(node.children[0])
                 return child if child.startswith("(") and child.endswith(")") else f"({child})"
+            if node.kind == "NOT":
+                child = serialize(node.children[0], "NOT")
+                return f"NOT {child}" if child.startswith("(") else f"NOT ({child})"
             rendered = f" {node.kind} ".join(serialize(child, node.kind) for child in node.children)
             if node.kind == "OR" or parent_kind == "AND" and node.kind == "OR":
                 return f"({rendered})"
             return rendered
+
+        allow_cross_owner = not any("on_conditions" in join for join in joins)
 
         def groups(node) -> list[tuple[str, str]]:
             if node.kind == "AND":
@@ -2140,9 +2201,9 @@ class PipelineNL2SQLGenerator:
                     result.extend(groups(child))
                 return result
             owner_set = owners(node)
-            if len(owner_set) != 1:
+            if not allow_cross_owner and len(owner_set) != 1:
                 raise SchemaValidationError("physical chain OR crosses predicate owners")
-            return [(next(iter(owner_set)), serialize(node))]
+            return [("" if allow_cross_owner and len(owner_set) != 1 else next(iter(owner_set)), serialize(node))]
 
         return [condition for _, condition in groups(tree)]
 
@@ -3866,12 +3927,36 @@ class PipelineNL2SQLGenerator:
                 if label_resolution is not None:
                     condition_text = self._schema_mask_condition_suffix(condition_text)
                     condition_original = self._schema_mask_condition_suffix(condition_original)
-                conditions = self._schema_resolve_conditions(
-                    condition_text,
-                    self._extract_conditions_enhanced(condition_text, condition_original),
-                    table_context,
-                    schema,
+                condition_executable = mask_nl2sql_non_executable(condition_text)
+                has_not_predicate_syntax = re.search(
+                    r"(?<!\bis\s)\bnot\s*(?:\(\s*)?[A-Za-z_][A-Za-z0-9_$.]*\s*"
+                    r"(?:=|!=|<>|>=|<=|>|<|\bin\b|\blike\b|\bbetween\b|\bis\b)",
+                    condition_executable,
+                    re.IGNORECASE,
+                ) or re.search(
+                    r"\b[A-Za-z_][A-Za-z0-9_$.]*\s+not\s+(?:between|like|in)\b",
+                    condition_executable,
+                    re.IGNORECASE,
                 )
+                if (
+                    not joins
+                    and re.search(r"\b(?:where|whose)\b", condition_text, re.IGNORECASE)
+                    and has_not_predicate_syntax is not None
+                ):
+                    conditions = self._schema_resolve_chain_where_conditions(
+                        condition_text,
+                        condition_original,
+                        table_context,
+                        schema,
+                        [],
+                    )
+                else:
+                    conditions = self._schema_resolve_conditions(
+                        condition_text,
+                        self._extract_conditions_enhanced(condition_text, condition_original),
+                        table_context,
+                        schema,
+                    )
             ordinary_conditions = list(conditions)
             subject_conditions: list[str] = []
             if whose_conditions and any(join.get("relational") for join in joins):
@@ -3905,15 +3990,19 @@ class PipelineNL2SQLGenerator:
                     }
                     base_conditions: list[str] = []
                     for condition in conditions:
-                        owner_match = re.match(
-                            r"\s*\(*\s*([A-Za-z_][A-Za-z0-9_$]*)\.([A-Za-z_][A-Za-z0-9_$]*)\b",
-                            condition,
-                        )
-                        if owner_match is None:
-                            raise SchemaValidationError(
-                                "LEFT physical chain condition owner is unresolved"
+                        executable_condition = mask_nl2sql_non_executable(condition)
+                        condition_owners = {
+                            owner.casefold()
+                            for owner in re.findall(
+                                r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b",
+                                executable_condition,
                             )
-                        owner_table = table_by_key.get(owner_match.group(1).casefold())
+                        }
+                        if len(condition_owners) != 1:
+                            raise SchemaValidationError(
+                                "LEFT physical chain condition owner is unresolved or crosses tables"
+                            )
+                        owner_table = table_by_key.get(next(iter(condition_owners)))
                         if owner_table is None:
                             raise SchemaValidationError(
                                 "LEFT physical chain condition table is outside chain"

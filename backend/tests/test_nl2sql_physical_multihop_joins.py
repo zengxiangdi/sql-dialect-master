@@ -1103,12 +1103,22 @@ def test_left_chain_same_owner_or_uses_where_or_join_on(text, expected):
     assert expected in result.sql
 
 
+def test_inner_chain_cross_owner_or_stays_in_where():
+    result = generate(
+        "show users.status joined with orders joined with shipments "
+        "where users.status = 'active' or orders.status = 'paid'",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "WHERE (users.status = 'active' OR orders.status = 'paid')" in result.sql
+    assert "INNER JOIN" in result.sql
+
+
 @pytest.mark.parametrize("text", [
-    "show users.status joined with orders joined with shipments where users.status = 'active' or orders.status = 'paid'",
     "show users.status left joined with orders left joined with shipments where users.status = 'active' or orders.status = 'paid'",
     "show users.status left joined with orders left joined with shipments where users.status = 'active' and (orders.status = 'paid' or users.status = 'pending')",
 ])
-def test_physical_chain_cross_owner_or_fails_closed(text):
+def test_left_chain_cross_owner_or_fails_closed(text):
     result = generate(text, schema())
     assert result.success is False
     assert result.sql is None
@@ -1138,8 +1148,6 @@ def test_left_chain_scalar_predicates_can_form_same_owner_or(predicate):
 
 
 @pytest.mark.parametrize("predicate", [
-    "not (users.status = 'active' or users.status = 'pending')",
-    "orders.id not between 1 and 5",
     "orders.status in (select status from orders)",
     "shipments.region like lower('east%')",
 ])
@@ -1151,6 +1159,162 @@ def test_physical_chain_unsupported_boolean_predicates_fail_closed(predicate):
     )
     assert result.success is False
     assert result.sql is None
+
+
+def test_chain_standalone_not_and_double_not():
+    for text, expected in (
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where not users.status = 'active'"
+            ),
+            "WHERE NOT (users.status = 'active')",
+        ),
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where not not users.status = 'active'"
+            ),
+            "WHERE NOT (NOT (users.status = 'active'))",
+        ),
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where not (users.status = 'active' or users.status = 'pending')"
+            ),
+            "WHERE NOT (users.status = 'active' OR users.status = 'pending')",
+        ),
+    ):
+        result = generate(text, schema())
+        assert result.success, result.explanation
+        assert expected in result.sql
+
+
+def test_inner_chain_cross_owner_not_stays_in_where():
+    result = generate(
+        "show users.status joined with orders joined with shipments "
+        "where not (users.status = 'active' or orders.status = 'paid')",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "WHERE NOT (users.status = 'active' OR orders.status = 'paid')" in result.sql
+
+
+def test_left_chain_same_owner_not_uses_where_and_on():
+    base = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where not (users.status = 'active' or users.status = 'pending')",
+        schema(),
+    )
+    assert base.success, base.explanation
+    assert "WHERE NOT (users.status = 'active' OR users.status = 'pending')" in base.sql
+
+    joined = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where not (orders.status = 'paid' or orders.status = 'pending')",
+        schema(),
+    )
+    assert joined.success, joined.explanation
+    assert "AND NOT (orders.status = 'paid' OR orders.status = 'pending')" in joined.sql
+    assert "WHERE NOT" not in joined.sql
+
+
+@pytest.mark.parametrize("predicate", [
+    "not (users.status = 'active' or orders.status = 'paid')",
+    "not (users.status = 'active' and orders.status = 'paid')",
+])
+def test_left_chain_cross_owner_not_fails_closed(predicate):
+    result = generate(
+        "show users.status left joined with orders left joined with shipments where "
+        + predicate,
+        schema(),
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_chain_not_between_in_like_and_leaf_operators():
+    for text, expected in (
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where orders.id not between 1 and 5"
+            ),
+            "orders.id NOT BETWEEN 1 and 5",
+        ),
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where orders.status not in ('paid','pending')"
+            ),
+            "orders.status NOT IN ('paid','pending')",
+        ),
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where orders.status not like 'p%'"
+            ),
+            "orders.status NOT LIKE 'p%'",
+        ),
+        (
+            (
+                "show users.status joined with orders joined with shipments "
+                "where not orders.id between 1 and 5"
+            ),
+            "NOT (orders.id BETWEEN 1 and 5)",
+        ),
+    ):
+        result = generate(text, schema())
+        assert result.success, result.explanation
+        assert expected in result.sql
+
+
+def test_ordinary_schema_aware_not_is_preserved():
+    result = generate("show users where not (status = 'active' or status = 'pending')", schema())
+    assert result.success, result.explanation
+    assert "WHERE NOT (users.status = 'active' OR users.status = 'pending')" in result.sql
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("show users where status not between 1 and 5", "users.status NOT BETWEEN 1 and 5"),
+    ("show users where status not like 'p%'", "users.status NOT LIKE 'p%'"),
+    ("show users where status not in ('active','pending')", "users.status NOT IN ('active','pending')"),
+    ("show users where status is not null", "status IS NOT NULL"),
+])
+def test_ordinary_schema_aware_leaf_negation(text, expected):
+    result = generate(text, schema())
+    assert result.success, result.explanation
+    assert expected in result.sql
+
+
+def test_no_schema_is_not_null_remains_supported():
+    result = generate("show users where status is not null")
+    assert result.success, result.explanation
+    assert "status IS NOT NULL" in result.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users where not status = 'active'",
+    "show users where status not between 1 and 5",
+    "show users where status not like 'p%'",
+])
+def test_no_schema_not_fails_closed(text):
+    result = generate(text)
+    assert result.success is False
+    assert result.sql is None
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_chain_not_predicates_parse_in_all_dialects(dialect):
+    result = generate(
+        "show users.status left joined with orders left joined with shipments "
+        "where not (orders.status = 'paid' or orders.status = 'pending') "
+        "and orders.id not between 1 and 5",
+        schema(),
+        dialect,
+    )
+    assert result.success, result.explanation
+    assert sqlglot.parse_one(result.sql, read=dialect) is not None
 
 
 def test_physical_chain_or_words_in_literals_and_comments_are_ignored():

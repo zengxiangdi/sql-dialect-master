@@ -861,24 +861,16 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
             ):
                 return _render_plan_failure("LEFT physical chain join entry is invalid")
             chain_tables.add(table_name.casefold())
-            table_prefix = re.escape(table_name)
-            if any(
-                re.match(
-                    rf"^\s*\(*\s*{table_prefix}\.[A-Za-z_][A-Za-z0-9_$]*\b",
-                    condition,
-                    re.IGNORECASE,
-                ) is None
-                for condition in on_conditions
-            ):
-                return _render_plan_failure("LEFT physical chain ON condition owner is invalid")
             for condition in on_conditions:
                 executable_condition = mask_non_executable(condition)
                 owners = re.findall(
                     r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b",
                     executable_condition,
                 )
-                if any(owner.casefold() != table_name.casefold() for owner in owners):
-                    return _render_plan_failure("LEFT physical chain ON condition crosses table owners")
+                if not owners or any(
+                    owner.casefold() != table_name.casefold() for owner in owners
+                ):
+                    return _render_plan_failure("LEFT physical chain ON condition owner is invalid")
 
     for join in ir.joins:
         if join.get("path"):

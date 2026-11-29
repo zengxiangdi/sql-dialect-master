@@ -85,12 +85,21 @@ def parse_predicate_tree(
 
     def parse_and() -> PredicateNode:
         nonlocal position
-        node = parse_primary()
+        node = parse_not()
         while position < len(tokens) and tokens[position][0] == "AND":
             position += 1
-            right = parse_primary()
+            right = parse_not()
             node = PredicateNode("AND", node.start, right.end, children=(node, right))
         return node
+
+    def parse_not() -> PredicateNode:
+        nonlocal position
+        if position < len(tokens) and tokens[position][0] == "NOT":
+            _token, start, _end, _index = tokens[position]
+            position += 1
+            child = parse_not()
+            return PredicateNode("NOT", start, child.end, children=(child,))
+        return parse_primary()
 
     def parse_primary() -> PredicateNode:
         nonlocal position
@@ -125,7 +134,7 @@ def _append_boolean_tokens(
     """Append executable connectors and parentheses from a leaf gap."""
     masked = mask_nl2sql_non_executable(text)
     cursor = 0
-    for match in re.finditer(r"\(|\)|\bAND\b|\bOR\b", masked, re.IGNORECASE):
+    for match in re.finditer(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b", masked, re.IGNORECASE):
         if masked[cursor:match.start()].strip():
             raise ValueError("predicate expression contains unsupported text")
         token = match.group(0).upper()
