@@ -1051,14 +1051,23 @@ def test_uniform_right_chain_is_normalized_to_reversed_left():
     assert "WHERE (users.status = 'active' OR orders.status = 'paid')" in result.sql
 
 
-def test_uniform_right_chain_rejects_aliases_and_mixed_kinds():
-    for text in (
-        "show users.status right joined with orders as o right joined with shipments as s",
+def test_uniform_right_chain_supports_aliases_and_rejects_mixed_kinds():
+    aliased = generate(
+        "show u.status from users as u right joined with orders as o "
+        "right joined with shipments as s",
+        schema(),
+    )
+    assert aliased.success, aliased.explanation
+    assert "FROM shipments AS s" in aliased.sql
+    assert "LEFT JOIN orders AS o" in aliased.sql
+    assert "LEFT JOIN users AS u" in aliased.sql
+
+    mixed = generate(
         "show users.status right joined with orders left joined with shipments",
-    ):
-        result = generate(text, schema())
-        assert result.success is False
-        assert result.sql is None
+        schema(),
+    )
+    assert mixed.success is False
+    assert mixed.sql is None
 
 
 def test_left_chain_rejects_mixed_kinds_and_unsupported_shapes():
@@ -1344,6 +1353,46 @@ def test_chain_not_predicates_parse_in_all_dialects(dialect):
     )
     assert result.success, result.explanation
     assert sqlglot.parse_one(result.sql, read=dialect) is not None
+
+
+def test_base_table_alias_from_clause_and_wildcard():
+    result = generate(
+        "show u.status from users as u joined with orders as o joined with shipments as s "
+        "where u.status = 'active' and o.status = 'paid'",
+        schema(),
+    )
+    assert result.success, result.explanation
+    assert "FROM users AS u" in result.sql
+    assert "u.status = 'active'" in result.sql
+    assert "o.status = 'paid'" in result.sql
+
+    wildcard = generate(
+        "show u.* from users as u joined with orders as o joined with shipments as s",
+        schema(),
+    )
+    assert wildcard.success, wildcard.explanation
+    assert "u.id, u.status, u.tenant_id" in wildcard.sql
+
+    all_alias = generate(
+        "show all from users as u joined with orders as o joined with shipments as s",
+        schema(),
+    )
+    assert all_alias.success, all_alias.explanation
+    assert "u.id, u.status, u.tenant_id" in all_alias.sql
+
+
+@pytest.mark.parametrize("text", [
+    "show users as u joined with orders as o joined with shipments as s",
+    "show u.status from orders as u joined with orders as o joined with shipments as s",
+    "show u.status from users as users joined with orders as o joined with shipments as s",
+    "show u.status from users as select joined with orders as o joined with shipments as s",
+    "show u.status from users as o joined with orders as o joined with shipments as s",
+    "show u.status from users as u joined with orders as o joined with shipments as s where users.status = 'active'",
+])
+def test_base_alias_unsupported_or_colliding_forms_fail_closed(text):
+    result = generate(text, schema())
+    assert result.success is False
+    assert result.sql is None
 
 
 def test_joined_table_aliases_render_and_qualify_predicates():

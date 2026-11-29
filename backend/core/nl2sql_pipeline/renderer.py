@@ -928,7 +928,13 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
                     "Explicit columns requested", 0.1,
                     detail=columns[0],
                 ))
-        sql = f"SELECT {distinct_kw}{select_clause}\nFROM {table}"
+        base_alias = joins[0].get("subject_alias") if joins else None
+        base_target = (
+            f"{table} AS {base_alias}"
+            if isinstance(base_alias, str) and base_alias
+            else table
+        )
+        sql = f"SELECT {distinct_kw}{select_clause}\nFROM {base_target}"
         explanation_parts.append(f"表: {table}")
         if table != "table_name":
             evidence.items.append(EvidenceItem(

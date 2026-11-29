@@ -2182,7 +2182,16 @@ class PipelineNL2SQLGenerator:
     def _schema_chain_tables(
         table: SchemaTableContext, joins: list[dict], schema: SchemaContext,
     ) -> tuple[SchemaTableContext, ...]:
-        tables = [table]
+        base_alias = joins[0].get("subject_alias") if joins else None
+        if isinstance(base_alias, str) and base_alias:
+            tables = [SchemaTableContext(
+                name=base_alias,
+                columns=table.columns,
+                has_column_metadata=table.has_column_metadata,
+                primary_key=table.primary_key,
+            )]
+        else:
+            tables = [table]
         seen_canonical = {table.key}
         for join in joins:
             candidates = schema.table_candidates(join.get("table", ""))
@@ -2301,11 +2310,17 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
 
             explicit_projection = re.sub(
+                r"\bfrom\s+[A-Za-z_][A-Za-z0-9_$.]*\s+as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+                " ",
+                projection,
+                flags=re.IGNORECASE,
+            )
+            explicit_projection = re.sub(
                 r"\b(?:show\s+)?(?:all\s+columns|all|everything)(?:\s+[A-Za-z_][A-Za-z0-9_$]*)?\b|"
                 r"(?<![\w$])\*[\s]*[A-Za-z_][A-Za-z0-9_$]*\b|"
                 r"\b[A-Za-z_][A-Za-z0-9_$]*\.\*",
                 " ",
-                projection,
+                explicit_projection,
                 flags=re.IGNORECASE,
             )
             if not re.search(r"\b(?:show|select)\b", explicit_projection, re.IGNORECASE):
@@ -3326,10 +3341,21 @@ class PipelineNL2SQLGenerator:
         before_mentions = self._schema_table_mentions(before, schema)
         if re.search(r"\b(?:full|outer|natural|cross|semi|anti|lateral)\b", executable, re.IGNORECASE):
             raise SchemaValidationError("only INNER physical join chains are supported")
-        # Only joined-table aliases are supported in this batch.  Base and
-        # column aliases are rejected before alias normalization.
-        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", before, re.IGNORECASE):
-            raise SchemaValidationError("physical chain base or column aliases are unsupported")
+        base_alias_match = re.search(
+            r"\bfrom\s+([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s+"
+            r"as\s+([A-Za-z_][A-Za-z0-9_$]*)\b",
+            before,
+            re.IGNORECASE,
+        )
+        base_alias = base_alias_match.group(2) if base_alias_match is not None else None
+        base_alias_table = base_alias_match.group(1) if base_alias_match is not None else None
+        before_without_base_alias = (
+            before[:base_alias_match.start()] + before[base_alias_match.end():]
+            if base_alias_match is not None
+            else before
+        )
+        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", before_without_base_alias, re.IGNORECASE):
+            raise SchemaValidationError("physical chain column aliases are unsupported")
         if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable[tail_start:], re.IGNORECASE):
             raise SchemaValidationError("physical chain column aliases are unsupported")
         names = [
@@ -3373,9 +3399,9 @@ class PipelineNL2SQLGenerator:
         else:
             raise SchemaValidationError("LEFT physical chain requires an explicit base table")
         names.insert(0, base.name)
-        aliases: list[str | None] = [None, *edge_aliases]
-        if chain_kind == "RIGHT" and any(alias is not None for alias in aliases):
-            raise SchemaValidationError("multi-hop RIGHT chains do not support aliases")
+        if base_alias_table is not None and base_alias_table.casefold() != base.name.casefold():
+            raise SchemaValidationError("physical chain base alias does not match the base table")
+        aliases: list[str | None] = [base_alias, *edge_aliases]
         used_aliases: set[str] = set()
         chain_table_keys = {name.casefold() for name in names}
         reserved_aliases = {
@@ -3383,7 +3409,7 @@ class PipelineNL2SQLGenerator:
             "join", "left", "right", "inner", "outer", "on", "as", "and", "or",
             "not", "in", "between", "like", "is", "null", "true", "false",
         }
-        for alias in aliases[1:]:
+        for alias in aliases:
             if alias is None:
                 continue
             alias_key = alias.casefold()
@@ -3453,7 +3479,7 @@ class PipelineNL2SQLGenerator:
 
         normalized_tables = list(reversed(tables)) if chain_kind == "RIGHT" else tables
         normalized_aliases = (
-            [None, *reversed(edge_aliases)] if chain_kind == "RIGHT" else aliases
+            list(reversed(aliases)) if chain_kind == "RIGHT" else aliases
         )
         normalized_join_kind = "LEFT" if chain_kind == "RIGHT" else chain_kind
         for index, (left, right) in enumerate(pairwise(normalized_tables), start=1):
@@ -3473,6 +3499,8 @@ class PipelineNL2SQLGenerator:
             if normalized_join_kind == "LEFT" and chain_kind != "RIGHT":
                 join["on_conditions"] = []
             joins.append(join)
+        if joins and normalized_aliases[0] is not None:
+            joins[0]["subject_alias"] = normalized_aliases[0]
         return normalized_tables[0], joins, (match_start, match_end)
 
     def _schema_resolve_path_whose(
@@ -4048,7 +4076,12 @@ class PipelineNL2SQLGenerator:
                             raise SchemaValidationError(
                                 "LEFT physical chain condition table is outside chain"
                             )
-                        if owner_table.key == table_context.key:
+                        base_alias = joins[0].get("subject_alias") if joins else None
+                        if owner_table.key == table_context.key or (
+                            isinstance(base_alias, str)
+                            and base_alias
+                            and owner_table.key == base_alias.casefold()
+                        ):
                             base_conditions.append(condition)
                             continue
                         owner_join = joins_by_key.get(owner_table.key)
