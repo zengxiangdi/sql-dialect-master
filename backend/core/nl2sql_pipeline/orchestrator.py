@@ -3312,17 +3312,20 @@ class PipelineNL2SQLGenerator:
             r"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_$]*))?"
         )
         chain_match = re.match(
-            rf"({edge_text}(?:\s+{edge_text}){{1,2}})",
+            rf"({edge_text}(?:\s+{edge_text}){{0,2}})",
             executable[chain_start:],
             re.IGNORECASE,
         )
         if chain_match is None:
             if len(list(edge_pattern.finditer(executable))) <= 1:
                 return None
-            raise SchemaValidationError("physical join chain must contain two or three edges")
+            raise SchemaValidationError("physical join chain must contain one to three edges")
         edge_matches = list(re.finditer(edge_text, chain_match.group(1), re.IGNORECASE))
-        if len(edge_matches) not in {2, 3}:
-            raise SchemaValidationError("physical join chain must contain two or three edges")
+        if len(edge_matches) not in {1, 2, 3}:
+            raise SchemaValidationError("physical join chain must contain one to three edges")
+        if len(edge_matches) == 1 and edge_matches[0].group(3) is None:
+            # Preserve the existing direct one-edge path when no alias is used.
+            return None
         edge_kinds = [
             (match.group(1) or "inner").upper()
             for match in edge_matches
@@ -3422,8 +3425,8 @@ class PipelineNL2SQLGenerator:
             used_aliases.add(alias_key)
         match_start = chain_start
         match_end = tail_start
-        if not 3 <= len(names) <= 4:
-            raise SchemaValidationError("physical join chain must contain two or three edges")
+        if not 2 <= len(names) <= 4:
+            raise SchemaValidationError("physical join chain must contain one to three edges")
         chain_name_keys = {name.casefold() for name in names}
         if any(mention.key not in chain_name_keys for mention in before_mentions):
             raise SchemaValidationError("physical chain projection references an extra table")
