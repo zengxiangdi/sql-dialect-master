@@ -532,10 +532,11 @@ class PipelineNL2SQLGenerator:
                 evidence=GenerationEvidence(),
             )
 
+        no_schema_executable_for_aliases = mask_nl2sql_non_executable(text)
         if re.search(
             r"\b[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*\s+"
             r"as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
-            mask_nl2sql_non_executable(text),
+            no_schema_executable_for_aliases,
             re.IGNORECASE,
         ):
             return NL2SQLResult(
@@ -548,6 +549,24 @@ class PipelineNL2SQLGenerator:
                 ),
                 confidence=0.0,
                 suggestions=["Provide schema metadata for projection aliases."],
+                evidence=GenerationEvidence(),
+            )
+        if re.search(
+            r"\b(?:from|joined\s+with|target)\s+[A-Za-z_][A-Za-z0-9_$.]*\s+"
+            r"as\s+[A-Za-z_][A-Za-z0-9_$]*\b",
+            no_schema_executable_for_aliases,
+            re.IGNORECASE,
+        ):
+            return NL2SQLResult(
+                success=False,
+                input_text=text,
+                dialect=dialect,
+                explanation=(
+                    "Table aliases require schema-aware resolution; "
+                    "provide a schema so aliases are preserved."
+                ),
+                confidence=0.0,
+                suggestions=["Provide schema metadata for table aliases."],
                 evidence=GenerationEvidence(),
             )
 
@@ -2937,7 +2956,16 @@ class PipelineNL2SQLGenerator:
             raise SchemaValidationError("joined-on clause is not executable")
         prefix = original_prefix
         kind = (prefix.group(1) or "inner").upper()
-        before_mentions = self._schema_table_mentions(text[:prefix.start()], schema)
+        before_text = text[:prefix.start()]
+        base_alias_match = re.search(
+            r"\bfrom\s+([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s+as\s+"
+            r"([A-Za-z_][A-Za-z0-9_$]*)\b",
+            before_text,
+            re.IGNORECASE,
+        )
+        base_alias = base_alias_match.group(2) if base_alias_match else None
+        base_alias_table = base_alias_match.group(1) if base_alias_match else None
+        before_mentions = self._schema_table_mentions(before_text, schema)
         if table_hint:
             subject_candidates = schema.table_candidates(table_hint)
             if len(subject_candidates) != 1:
@@ -2947,6 +2975,8 @@ class PipelineNL2SQLGenerator:
             subject = before_mentions[0]
         else:
             raise SchemaValidationError("joined-on subject is missing")
+        if base_alias_table is not None and base_alias_table.casefold() != subject.key:
+            raise SchemaValidationError("joined-on base alias does not match subject")
 
         remainder = executable[prefix.end():]
         left_match = _SCHEMA_JOINED_ON_OPERAND.match(remainder.lstrip())
@@ -2966,21 +2996,57 @@ class PipelineNL2SQLGenerator:
         value_end = right_offset + right_match.end()
 
         tail = executable[value_end:]
+        target_alias_match = re.match(
+            r"\s+target\s+([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)\s+as\s+"
+            r"([A-Za-z_][A-Za-z0-9_$]*)\b",
+            tail,
+            re.IGNORECASE,
+        )
+        target_alias = target_alias_match.group(2) if target_alias_match else None
+        target_alias_table = target_alias_match.group(1) if target_alias_match else None
+        if target_alias_match:
+            value_end += target_alias_match.end()
+            tail = executable[value_end:]
         stripped_tail = tail.strip()
         if stripped_tail and not re.match(
-            r"^(?:where|whose|order(?:ed)?\s+by|sort(?:ed)?\s+by)\b",
+            r"^(?:where|whose|group(?:ed)?\s+by|order(?:ed)?\s+by|sort(?:ed)?\s+by)\b",
             stripped_tail,
             re.IGNORECASE,
         ):
             raise SchemaValidationError("unexpected text after joined-on equality")
 
+        alias_to_table: dict[str, SchemaTableContext] = {}
+        if base_alias:
+            alias_to_table[base_alias.casefold()] = subject
+        if target_alias and target_alias_table:
+            target_candidates = schema.table_candidates(target_alias_table)
+            if len(target_candidates) != 1:
+                raise SchemaValidationError("joined-on target alias table is not unique")
+            alias_to_table[target_alias.casefold()] = target_candidates[0]
+        if base_alias and target_alias and base_alias.casefold() == target_alias.casefold():
+            raise SchemaValidationError("joined-on aliases must be unique")
+        reserved_aliases = {
+            "select", "from", "where", "group", "order", "having", "limit",
+            "join", "left", "right", "inner", "outer", "on", "as", "and", "or",
+            "not", "in", "between", "like", "is", "null", "true", "false",
+            "target",
+        }
+        schema_table_names = {table.name.casefold() for table in schema.tables}
+        for alias in (base_alias, target_alias):
+            if alias is None:
+                continue
+            if alias.casefold() in reserved_aliases:
+                raise SchemaValidationError("joined-on alias is a reserved keyword")
+            if alias.casefold() in schema_table_names:
+                raise SchemaValidationError("joined-on alias collides with a table name")
+
         def resolve_endpoint(raw: str) -> tuple[SchemaTableContext, str]:
             parts = raw.split(".")
             table_name = ".".join(parts[:-1])
             candidates = schema.table_candidates(table_name)
-            if len(candidates) != 1:
+            table = candidates[0] if len(candidates) == 1 else alias_to_table.get(table_name.casefold())
+            if table is None:
                 raise SchemaValidationError("joined-on table is not unique")
-            table = candidates[0]
             column = schema.canonical_column(table, parts[-1])
             if column is None:
                 raise SchemaValidationError("joined-on column is outside the schema")
@@ -2988,6 +3054,8 @@ class PipelineNL2SQLGenerator:
 
         left_table, left_column = resolve_endpoint(left_raw)
         right_table, right_column = resolve_endpoint(right_raw)
+        if base_alias and re.match(rf"{re.escape(subject.name)}\.", left_raw, re.IGNORECASE) or base_alias and re.match(rf"{re.escape(subject.name)}\.", right_raw, re.IGNORECASE):
+            raise SchemaValidationError("joined-on cannot mix canonical and aliased subject qualifiers")
         if left_table.key == right_table.key:
             raise SchemaValidationError("self joined-on is unsupported")
         endpoint_tables = {left_table.key, right_table.key}
@@ -2997,6 +3065,18 @@ class PipelineNL2SQLGenerator:
         if len(target_keys) != 1:
             raise SchemaValidationError("joined-on target is ambiguous")
         target = right_table if right_table.key in target_keys else left_table
+        if target_alias and target_alias_table is not None:
+            target_candidate = schema.table_candidates(target_alias_table)
+            if len(target_candidate) != 1 or target_candidate[0].key != target.key:
+                raise SchemaValidationError("joined-on target alias is outside endpoint")
+        endpoint_qualifiers = {
+            left_table.key: left_raw.split(".")[0].casefold(),
+            right_table.key: right_raw.split(".")[0].casefold(),
+        }
+        if base_alias and endpoint_qualifiers.get(subject.key) == subject.name.casefold():
+            raise SchemaValidationError("joined-on cannot mix canonical and aliased subject qualifiers")
+        if target_alias and endpoint_qualifiers.get(target.key) == target.name.casefold():
+            raise SchemaValidationError("joined-on cannot mix canonical and aliased target qualifiers")
         mentions = self._schema_table_mentions(text, schema)
         if {table.key for table in mentions} - endpoint_tables:
             raise SchemaValidationError("joined-on contains an extra table")
@@ -3020,14 +3100,31 @@ class PipelineNL2SQLGenerator:
                     (left_table.key, left_column.casefold()),
                     (right_table.key, right_column.casefold()),
                 }
+                if base_alias:
+                    supplied = {
+                        (subject.key, left_column.casefold()) if qualifier.casefold() == base_alias.casefold() else item
+                        for qualifier, item in [
+                            (left_raw.split(".")[0], (left_table.key, left_column.casefold())),
+                            (right_raw.split(".")[0], (right_table.key, right_column.casefold())),
+                        ]
+                    }
                 return declared == supplied
 
             if sum(matches_relationship(item) for item in raw_relationships) != 1:
                 raise SchemaValidationError("joined-on does not match a unique relationship")
 
+        def render_qualifier(owner: SchemaTableContext) -> str:
+            if owner.key == subject.key and base_alias:
+                return base_alias
+            if owner.key == target.key and target_alias:
+                return target_alias
+            return owner.name
+
+        if target_alias and target_alias_table and target.key != target_alias_table.casefold():
+            raise SchemaValidationError("joined-on target alias is outside endpoint")
         condition = (
-            f"{left_table.name}.{left_column} = "
-            f"{right_table.name}.{right_column}"
+            f"{render_qualifier(left_table)}.{left_column} = "
+            f"{render_qualifier(right_table)}.{right_column}"
         )
         span = (prefix.start(), value_end)
         return subject, [{
@@ -3037,6 +3134,8 @@ class PipelineNL2SQLGenerator:
             "condition": condition,
             "relational": False,
             "join_spec": JoinSpec(kind=kind, matched_text="joined on"),
+            **({"alias": target_alias} if target_alias else {}),
+            **({"subject_alias": base_alias} if base_alias else {}),
         }], span
 
     def _schema_resolve_joined_with(
@@ -3910,7 +4009,18 @@ class PipelineNL2SQLGenerator:
                 text, table_hint, schema
             )
             physical_chain_resolution = None
-            if joined_on_resolution is None:
+            if joined_on_resolution is not None and any(
+                join.get("alias") or join.get("subject_alias")
+                for join in joined_on_resolution[1]
+            ):
+                # Reuse the alias-aware chain ownership path instead of the
+                # canonical direct joined-on resolver.
+                for join in joined_on_resolution[1]:
+                    if join.get("type") == "LEFT":
+                        join.setdefault("on_conditions", [])
+                physical_chain_resolution = joined_on_resolution
+                joined_on_resolution = None
+            if joined_on_resolution is None and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     text, table_hint, schema
                 )
