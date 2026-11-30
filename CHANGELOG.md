@@ -2,6 +2,41 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.20.0] - 2026-11-30
+
+### New
+
+- Added base and target table aliases for schema-aware direct one-edge
+  `joined on`, including `from users as u` and `target orders as o`.
+- Routed aliased joined-on plans through alias-aware physical-chain ownership
+  so projection, filters, GROUP BY, ORDER BY, aggregates, LEFT ON/WHERE, and
+  RIGHT joins use one consistent alias map.
+- Added `target` alias declaration parsing without consuming column aliases.
+
+### Fixed
+
+- Kept canonical joined-on and no-alias behavior unchanged.
+- Kept canonical/alias qualifier mixing, missing target aliases, duplicate or
+  reserved aliases, target aliases outside endpoints, unknown endpoints, and
+  no-schema aliases fail closed.
+- Preserved existing table-alias, column-alias, direct joined-with, and
+  physical-chain behavior.
+
+### Quality
+
+- Full suite: 5489 passed, 38 skipped in the local audit environment.
+- Coverage: 92.72%; all 8 guarded modules meet the 90% gate.
+- Joined-on tests: 76 passed.
+- Ruff, mypy, Bandit, strict deprecation warnings, README and release
+  consistency checks pass.
+- Code scanning: 0 open alerts.
+
+### Notes
+
+- Complex expressions and subqueries remain a separate parser/design batch.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.19.0] - 2026-11-30
 
 ### New
