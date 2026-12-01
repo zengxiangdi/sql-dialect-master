@@ -64,6 +64,14 @@ from .clause_extract import (
     extract_ordering as _pipeline_extract_ordering,
 )
 from .dialect import apply_dialect_adjustments as _apply_dialect_adjustments_impl
+from .expressions import (
+    ColumnRef,
+    bind_projection_expression,
+    parse_expression_span,
+    projection_expression_identity,
+    serialize_expression,
+    validate_expression_source,
+)
 from .intent import (
     analyze_intent as _analyze_intent,
 )
@@ -76,6 +84,7 @@ from .intent import (
 from .models import NL2SQLResult
 from .predicates import extract_conditions as _extract_conditions_enhanced_impl
 from .predicates import parse_predicate_tree
+from .projection_expressions import find_projection_expressions
 from .renderer import add_limit as _add_limit_impl
 from .renderer import render_sql as _render_sql_impl
 from .resolution import (
@@ -493,6 +502,12 @@ class PipelineNL2SQLGenerator:
                 evidence=GenerationEvidence(),
             )
 
+        projection_spans = find_projection_expressions(text, executable_intent)
+        if projection_spans is not None and schema is None:
+            return self._schema_failure(
+                text, dialect, "Projection expressions require a schema-aware physical join."
+            )
+
         if schema is not None:
             return self._generate_with_schema(
                 text,
@@ -502,6 +517,7 @@ class PipelineNL2SQLGenerator:
                 column_hints,
                 analysis,
                 schema,
+                projection_spans=projection_spans,
             )
 
         # The legacy no-schema parser does not retain unary NOT or NOT
@@ -2335,22 +2351,10 @@ class PipelineNL2SQLGenerator:
                     raise SchemaValidationError("physical chain wildcard table is outside the chain")
                 if wildcard_table.key not in {item.key for item in wildcard_tables}:
                     wildcard_tables.append(wildcard_table)
-            if not wildcard_tables:
-                raise SchemaValidationError("physical chain wildcard has no table")
-            if any(not item.has_column_metadata or not item.columns for item in wildcard_tables):
-                raise SchemaValidationError("physical chain wildcard requires complete column metadata")
-
-            expanded: list[str] = []
-            seen_expanded: set[tuple[str, str]] = set()
-            for chain_table in tables:
-                if chain_table.key not in {item.key for item in wildcard_tables}:
-                    continue
-                for column in sorted(chain_table.columns, key=lambda value: (value.casefold(), value)):
-                    key = (chain_table.key, column.casefold())
-                    if key in seen_expanded:
-                        continue
-                    seen_expanded.add(key)
-                    expanded.append(f"{chain_table.name}.{column}")
+            expanded = self._schema_expand_chain_wildcards(
+                tables, {item.key for item in wildcard_tables},
+            )
+            seen_expanded = {column.casefold() for column in expanded}
             if len(expanded) > 256:
                 raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
 
@@ -2377,7 +2381,7 @@ class PipelineNL2SQLGenerator:
                 if column == "*":
                     continue
                 owner, canonical = self._schema_chain_resolve_column(column.split("."), tables, schema)
-                key = (owner.key, canonical.casefold())
+                key = f"{owner.key}.{canonical.casefold()}"
                 if key not in seen_expanded:
                     seen_expanded.add(key)
                     expanded.append(f"{owner.name}.{canonical}")
@@ -2450,6 +2454,106 @@ class PipelineNL2SQLGenerator:
                     raise SchemaValidationError("physical chain projection column is outside schema")
                 deduped.append(f"{projection_owner.name}.{projection_column}")
         return self._schema_apply_projection_aliases(deduped or ["*"], column_aliases)
+
+    @staticmethod
+    def _schema_expand_chain_wildcards(
+        tables: tuple[SchemaTableContext, ...], selected: set[str],
+    ) -> list[str]:
+        expanded: dict[str, str] = {}
+        for table in tables:
+            if table.key not in selected:
+                continue
+            if not table.has_column_metadata or not table.columns:
+                raise SchemaValidationError("physical chain wildcard requires complete column metadata")
+            for column in sorted(table.columns, key=lambda value: (value.casefold(), value)):
+                qualified = f"{table.name}.{column}"
+                expanded.setdefault(qualified.casefold(), qualified)
+        return list(expanded.values())
+
+    def _schema_resolve_projection_expressions(
+        self,
+        text: str,
+        executable: str,
+        spans: tuple[tuple[int, int], ...],
+        table: SchemaTableContext,
+        schema: SchemaContext,
+        joins: list[dict],
+    ) -> list[str]:
+        tables = self._schema_chain_tables(table, joins, schema)
+        aliases = self._schema_projection_column_aliases(text, tables, schema, joins)
+        alias_names = {alias.casefold() for alias in aliases.values()}
+        canonical_tables = {
+            owner.key: source.casefold()
+            for owner, source in zip(tables, [table.name, *(join["table"] for join in joins)], strict=True)
+        }
+        rendered_tables = {owner.name.casefold(): owner.key for owner in tables}
+
+        def resolve_column(column: ColumnRef) -> tuple[str, str]:
+            if column.name.casefold() in alias_names:
+                raise SchemaValidationError("projection aliases cannot be expression inputs")
+            owner, canonical = self._schema_chain_resolve_column(column.name.split("."), tables, schema)
+            return f"{owner.name}.{canonical}", canonical_tables[owner.key]
+
+        wildcard_tables: set[str] = set()
+        explicit_items: list[tuple[str, bool]] = []
+        seen_expressions: set[tuple] = set()
+        for start, end in spans:
+            segment = executable[start:end].strip()
+            all_columns = re.fullmatch(
+                r"(?:all(?:\s+columns)?|\*)"
+                r"(?:\s+([A-Za-z_][A-Za-z0-9_$.]*))?",
+                segment,
+                re.IGNORECASE,
+            )
+            if all_columns is not None:
+                base_name = all_columns.group(1)
+                if base_name is not None and base_name.casefold() not in {table.key, tables[0].key}:
+                    raise SchemaValidationError("physical chain wildcard base does not match")
+                if base_name is None and not re.search(
+                    r"\bfrom\s+[A-Za-z_][A-Za-z0-9_$.]*\b", executable, re.IGNORECASE,
+                ):
+                    raise SchemaValidationError("physical chain wildcard requires an explicit base")
+                wildcard_tables.update(owner.key for owner in tables)
+                continue
+            wildcard = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_$.]*)\.\*", segment)
+            if wildcard is not None:
+                key = wildcard.group(1).casefold()
+                if key not in canonical_tables and key not in rendered_tables:
+                    raise SchemaValidationError("physical chain wildcard table is outside the chain")
+                wildcard_tables.add(rendered_tables.get(key, key))
+                continue
+            simple_alias = re.fullmatch(
+                r"([A-Za-z_][A-Za-z0-9_$.]*)\s+as\s+[A-Za-z_][A-Za-z0-9_$]*",
+                segment,
+                re.IGNORECASE,
+            )
+            if simple_alias is not None:
+                end = start + executable[start:end].find(segment) + simple_alias.end(1)
+            node = parse_expression_span(text, start, end)
+            if isinstance(node, ColumnRef):
+                owner, canonical = self._schema_chain_resolve_column(node.name.split("."), tables, schema)
+                explicit_items.append((f"{owner.name}.{canonical}", False))
+                continue
+            resolved = bind_projection_expression(node, resolve_column)
+            if joins[0]["type"] == "LEFT" and len(resolved.owner_set) != 1:
+                raise SchemaValidationError("LEFT projection expressions require a single owner")
+            identity = projection_expression_identity(resolved)
+            if identity not in seen_expressions:
+                seen_expressions.add(identity)
+                explicit_items.append((serialize_expression(resolved), True))
+
+        expanded = self._schema_expand_chain_wildcards(tables, wildcard_tables)
+        seen_columns = {column.casefold() for column in expanded}
+        columns = self._schema_apply_projection_aliases(expanded, aliases)
+        for value, is_expression in explicit_items:
+            if is_expression:
+                columns.append(value)
+            elif value.casefold() not in seen_columns:
+                seen_columns.add(value.casefold())
+                columns.extend(self._schema_apply_projection_aliases([value], aliases))
+        if wildcard_tables and len(columns) > 256:
+            raise SchemaValidationError("physical chain wildcard expansion exceeds column limit")
+        return columns
 
     @staticmethod
     def _schema_projection_column_aliases(
@@ -3520,6 +3624,8 @@ class PipelineNL2SQLGenerator:
         text: str,
         table_hint: str | None,
         schema: SchemaContext,
+        *,
+        projection_expressions: bool = False,
     ) -> tuple[SchemaTableContext, list[dict], tuple[int, int]] | None:
         """Resolve an explicit linear INNER or uniform LEFT join chain."""
         executable = mask_nl2sql_non_executable(text)
@@ -3550,7 +3656,7 @@ class PipelineNL2SQLGenerator:
         edge_matches = list(re.finditer(edge_text, chain_match.group(1), re.IGNORECASE))
         if len(edge_matches) not in {1, 2, 3}:
             raise SchemaValidationError("physical join chain must contain one to three edges")
-        if len(edge_matches) == 1 and edge_matches[0].group(3) is None:
+        if len(edge_matches) == 1 and edge_matches[0].group(3) is None and not projection_expressions:
             # Preserve the existing direct one-edge path when no alias is used.
             return None
         edge_kinds = [
@@ -3562,7 +3668,11 @@ class PipelineNL2SQLGenerator:
         chain_kind = edge_kinds[0]
         if chain_kind not in {"INNER", "LEFT", "RIGHT"}:
             raise SchemaValidationError("physical join chain kind is unsupported")
-        if chain_kind == "INNER" and any(match.group(1) for match in edge_matches):
+        if projection_expressions and chain_kind == "RIGHT":
+            raise SchemaValidationError("RIGHT join projection expressions are unsupported")
+        if chain_kind == "INNER" and any(match.group(1) for match in edge_matches) and not (
+            projection_expressions and len(edge_matches) == 1
+        ):
             raise SchemaValidationError("explicit INNER physical chain syntax is unsupported")
         tail_start = chain_start + chain_match.end()
         if edge_pattern.search(executable[tail_start:]) is not None:
@@ -3988,6 +4098,8 @@ class PipelineNL2SQLGenerator:
         column_hints: list[str] | None,
         analysis: dict,
         schema: SchemaContext,
+        *,
+        projection_spans: tuple[tuple[int, int], ...] | None = None,
     ) -> NL2SQLResult:
         """Generate through the enhanced path with strict schema resolution."""
         try:
@@ -3999,6 +4111,19 @@ class PipelineNL2SQLGenerator:
                 executable_text,
                 re.IGNORECASE,
             ) is not None
+            if projection_spans is not None:
+                validate_expression_source(text)
+                if (
+                    column_hints
+                    or zero_count_intent
+                    or unique_whose_scope
+                    or re.search(
+                        r"(?<![\w$.])(?:exists|union|intersect|except|having|over|using)(?![\w$.])",
+                        executable_text,
+                        re.IGNORECASE,
+                    )
+                ):
+                    raise SchemaValidationError("projection expressions conflict with another query shape")
             if unique_whose_scope or physical_chain_requested:
                 parsed_whose_list = self._schema_parse_whose_list(text)
             else:
@@ -4022,8 +4147,10 @@ class PipelineNL2SQLGenerator:
                 joined_on_resolution = None
             if joined_on_resolution is None and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
-                    text, table_hint, schema
+                    text, table_hint, schema, projection_expressions=projection_spans is not None,
                 )
+            if projection_spans is not None and physical_chain_resolution is None:
+                raise SchemaValidationError("projection expressions require a schema-aware physical join")
             if physical_chain_resolution is not None and re.search(
                 r"\bcount\s*\(\s*distinct\b|\b(?:count\s+distinct|count\s+unique)\b",
                 executable_text,
@@ -4201,6 +4328,9 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("too many whose predicates for this shape")
             condition_text = text_lower
             condition_original = text
+            if projection_spans is not None:
+                condition_text = self._schema_mask_spans(condition_text, projection_spans)
+                condition_original = self._schema_mask_spans(condition_original, projection_spans)
             if joined_on_span is not None:
                 condition_text = self._schema_mask_span(condition_text, joined_on_span)
                 condition_original = self._schema_mask_span(condition_original, joined_on_span)
@@ -4251,19 +4381,22 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError(
                     "zero-count requests require a unique-count path and group label"
                 )
-            columns = (
-                self._schema_resolve_chain_columns(
+            if projection_spans is not None:
+                columns = self._schema_resolve_projection_expressions(
+                    text, executable_text, projection_spans, table_context, schema, joins,
+                )
+            elif physical_chain_resolution is not None:
+                columns = self._schema_resolve_chain_columns(
                     metric_text, table_context, schema, joins, column_hints,
                 )
-                if physical_chain_resolution is not None
-                else self._schema_resolve_columns(
+            else:
+                columns = self._schema_resolve_columns(
                     metric_text,
                     table_context,
                     column_hints,
                     schema,
                     suppress_quantity_token=count_metric is not None,
                 )
-            )
             if physical_chain_resolution is not None:
                 conditions = self._schema_resolve_chain_where_conditions(
                     condition_text, condition_original, table_context, schema, joins,
@@ -4708,7 +4841,8 @@ class PipelineNL2SQLGenerator:
                     list(finalized.suggestions),
                 )
             return finalized
-        except (SchemaValidationError, ValueError):
+        except (SchemaValidationError, ValueError) as exc:
+            logger.debug("schema generation rejected: %s", exc, exc_info=True)
             return self._schema_failure(
                 text,
                 dialect,
