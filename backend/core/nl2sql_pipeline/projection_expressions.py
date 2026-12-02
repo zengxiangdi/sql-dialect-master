@@ -132,16 +132,6 @@ def find_projection_expressions(text: str, executable: str | None = None) -> tup
     ):
         return spans
 
-    # Detect unsupported expression syntax in non-projection clauses so it
-    # cannot silently fall through to the scalar predicate/order resolvers.
-    tail = masked[end:]
-    if (
-        re.search(r"\b(?:joined\s+with|joined\s+on)\b", masked, re.IGNORECASE)
-        and
-        re.search(r"\b(?:where|whose|on|group(?:ed)?\s+by|order(?:ed)?\s+by)\b", tail, re.IGNORECASE)
-        and re.search(r"[+\-*/%]|\b(?:lower|upper|abs|round|case|select|exists|over|cast|date|interval|coalesce)\s*", tail, re.IGNORECASE)
-    ):
-        return spans
     return None
 
 

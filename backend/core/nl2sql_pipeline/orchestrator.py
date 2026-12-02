@@ -66,6 +66,8 @@ from .clause_extract import (
 from .dialect import apply_dialect_adjustments as _apply_dialect_adjustments_impl
 from .expressions import (
     ColumnRef,
+    ExpressionSyntaxError,
+    bind_predicate_expression,
     bind_projection_expression,
     parse_expression_span,
     projection_expression_identity,
@@ -503,7 +505,25 @@ class PipelineNL2SQLGenerator:
             )
 
         projection_spans = find_projection_expressions(text, executable_intent)
-        if projection_spans is not None and schema is None:
+        predicate_expression_requested = bool(
+            re.search(
+                r"\b(?:where|whose)\b[^;]*?(?:[+*/%]|\b(?:lower|upper|abs|round)\s*\()",
+                executable_intent,
+                re.IGNORECASE,
+            )
+        )
+        if projection_spans is not None and predicate_expression_requested:
+            if len(re.findall(r"\bjoined\s+with\b", executable_intent, re.IGNORECASE)) > 1:
+                return self._schema_failure(
+                    text, dialect, "Projection and predicate expressions cannot be combined across multi-hop chains."
+                )
+            projection_spans = None
+            predicate_expression_requested = False
+        if predicate_expression_requested and schema is None:
+            return self._schema_failure(
+                text, dialect, "Predicate expressions require schema-aware resolution."
+            )
+        if (projection_spans is not None or predicate_expression_requested) and schema is None:
             return self._schema_failure(
                 text, dialect, "Projection expressions require a schema-aware physical join."
             )
@@ -518,6 +538,7 @@ class PipelineNL2SQLGenerator:
                 analysis,
                 schema,
                 projection_spans=projection_spans,
+                predicate_expression_requested=predicate_expression_requested,
             )
 
         # The legacy no-schema parser does not retain unary NOT or NOT
@@ -1955,6 +1976,13 @@ class PipelineNL2SQLGenerator:
         if boundary is not None:
             end = start + boundary.start()
         boolean_text = executable[start:end]
+        predicate_expression_text = bool(
+            re.search(
+                r"[+*/%]|\b(?:lower|upper|abs|round)\s*\(",
+                boolean_text,
+                re.IGNORECASE,
+            )
+        )
         unary_not = re.search(
             r"(?<!\bis\s)\bnot\b(?!\s+(?:in|like|between)\b)",
             boolean_text,
@@ -1963,6 +1991,7 @@ class PipelineNL2SQLGenerator:
         if (
             re.search(r"\bor\b", boolean_text, re.IGNORECASE)
             or unary_not is not None
+            or predicate_expression_text
             or (
                 re.search(r"[()]", boolean_text)
                 and re.search(r"\band\b|\bor\b", boolean_text, re.IGNORECASE)
@@ -2071,6 +2100,9 @@ class PipelineNL2SQLGenerator:
         joins: list[dict],
     ) -> list[str]:
         executable = mask_nl2sql_non_executable(original[start:end])
+        predicate_expression_text = bool(
+            re.search(r"[+*/%]|\b(?:lower|upper|abs|round)\s*\(", executable, re.IGNORECASE)
+        )
         connector_matches: list[tuple[int, int]] = []
         between_pending = False
         for match in re.finditer(r"\bbetween\b|\band\b|\bor\b", executable, re.IGNORECASE):
@@ -2127,6 +2159,8 @@ class PipelineNL2SQLGenerator:
         if leaf_start >= leaf_end:
             raise SchemaValidationError("physical chain boolean leaf is empty")
         leaf_spans.append((leaf_start, leaf_end))
+        if predicate_expression_text and len(leaf_spans) == 1:
+            leaf_spans = [(0, len(executable))]
 
         chain_tables = self._schema_chain_tables(table, joins, schema)
         lhs_pattern = re.compile(
@@ -2138,6 +2172,38 @@ class PipelineNL2SQLGenerator:
         for leaf_start, leaf_end in leaf_spans:
             leaf_text = original[start + leaf_start:start + leaf_end]
             normalized = mask_nl2sql_non_executable(leaf_text)
+            expression_intent = bool(
+                re.search(
+                    r"[+*/%]|\b(?:lower|upper|abs|round)\s*\(|\b(?:is\s+null|is\s+not\s+null)\b",
+                    normalized,
+                    re.IGNORECASE,
+                )
+            )
+            if expression_intent:
+                try:
+                    expression_node = parse_expression_span(
+                        original,
+                        start + leaf_start,
+                        start + leaf_end,
+                    )
+                    def resolve_expression_column(column: ColumnRef) -> tuple[str, str]:
+                        owner_context, canonical_column = self._schema_chain_resolve_column(
+                            column.name.split("."), chain_tables, schema,
+                        )
+                        return f"{owner_context.name}.{canonical_column}", owner_context.name
+
+                    bound_expression = bind_predicate_expression(
+                        expression_node, resolve_expression_column,
+                    )
+                    rendered_expression = serialize_expression(bound_expression)
+                    expression_owners = bound_expression.owner_set
+                    if not expression_owners:
+                        raise SchemaValidationError("predicate expression has no column owner")
+                    owner_value = next(iter(expression_owners)) if len(expression_owners) == 1 else None
+                    leaves.append((leaf_start, leaf_end, rendered_expression, owner_value))
+                    continue
+                except (ExpressionSyntaxError, ValueError, SchemaValidationError):
+                    raise SchemaValidationError("physical chain predicate expression is unsupported")
             lhs = lhs_pattern.match(normalized)
             if lhs is None:
                 raise SchemaValidationError("physical chain boolean leaf is unsupported")
@@ -4100,6 +4166,7 @@ class PipelineNL2SQLGenerator:
         schema: SchemaContext,
         *,
         projection_spans: tuple[tuple[int, int], ...] | None = None,
+        predicate_expression_requested: bool = False,
     ) -> NL2SQLResult:
         """Generate through the enhanced path with strict schema resolution."""
         try:
@@ -4111,6 +4178,10 @@ class PipelineNL2SQLGenerator:
                 executable_text,
                 re.IGNORECASE,
             ) is not None
+            if projection_spans is not None and predicate_expression_requested:
+                projection_spans = None
+            if predicate_expression_requested:
+                validate_expression_source(text)
             if projection_spans is not None:
                 validate_expression_source(text)
                 if (
@@ -4124,6 +4195,10 @@ class PipelineNL2SQLGenerator:
                     )
                 ):
                     raise SchemaValidationError("projection expressions conflict with another query shape")
+            if predicate_expression_requested and (
+                zero_count_intent or unique_whose_scope
+            ):
+                raise SchemaValidationError("predicate expressions conflict with another query shape")
             if unique_whose_scope or physical_chain_requested:
                 parsed_whose_list = self._schema_parse_whose_list(text)
             else:
@@ -4149,8 +4224,14 @@ class PipelineNL2SQLGenerator:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     text, table_hint, schema, projection_expressions=projection_spans is not None,
                 )
+            if predicate_expression_requested and physical_chain_resolution is None:
+                physical_chain_resolution = self._schema_resolve_physical_join_chain(
+                    text, table_hint, schema, projection_expressions=True,
+                )
             if projection_spans is not None and physical_chain_resolution is None:
                 raise SchemaValidationError("projection expressions require a schema-aware physical join")
+            if predicate_expression_requested and physical_chain_resolution is None and joined_on_resolution is None:
+                raise SchemaValidationError("predicate expressions require schema-aware joins")
             if physical_chain_resolution is not None and re.search(
                 r"\bcount\s*\(\s*distinct\b|\b(?:count\s+distinct|count\s+unique)\b",
                 executable_text,
@@ -4386,8 +4467,15 @@ class PipelineNL2SQLGenerator:
                     text, executable_text, projection_spans, table_context, schema, joins,
                 )
             elif physical_chain_resolution is not None:
+                projection_metric_text = metric_text
+                where_in_metric = re.search(r"\b(?:where|whose)\b", projection_metric_text, re.IGNORECASE)
+                if where_in_metric is not None:
+                    projection_metric_text = self._schema_mask_span(
+                        projection_metric_text,
+                        (where_in_metric.start(), len(projection_metric_text)),
+                    )
                 columns = self._schema_resolve_chain_columns(
-                    metric_text, table_context, schema, joins, column_hints,
+                    projection_metric_text, table_context, schema, joins, column_hints,
                 )
             else:
                 columns = self._schema_resolve_columns(
@@ -4483,9 +4571,14 @@ class PipelineNL2SQLGenerator:
                                 "LEFT physical chain condition owner is unresolved"
                             )
                         if len(condition_owners) != 1:
-                            # A cross-owner boolean expression cannot be split
-                            # across ON/WHERE without changing its meaning.
-                            # Keep it whole as a post-join WHERE predicate.
+                            if predicate_expression_requested and re.search(
+                                r"[+*/%]|\b(?:LOWER|UPPER|ABS|ROUND)\s*\(",
+                                executable_condition,
+                                re.IGNORECASE,
+                            ):
+                                raise SchemaValidationError(
+                                    "LEFT physical chain condition crosses owners"
+                                )
                             base_conditions.append(condition)
                             continue
                         owner_table = table_by_key.get(next(iter(condition_owners)))
