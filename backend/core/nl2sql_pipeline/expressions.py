@@ -87,7 +87,6 @@ class IsNull(ExpressionNode):
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*")
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)")
 _FUNCTIONS = {"LOWER": (1, 1), "UPPER": (1, 1), "ABS": (1, 1), "ROUND": (1, 2)}
-_AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 _COMPARISONS = {"=", "!=", "<>", ">", ">=", "<", "<="}
 _BINARY_PRECEDENCE = {"+": 10, "-": 10, "*": 20, "/": 20, "%": 20}
 _LINE_END = re.compile(r"[\r\n]")
@@ -382,8 +381,6 @@ def validate_function_allowlist(node: ExpressionNode) -> None:
             raise ExpressionSyntaxError(f"function {node.name} is not allowed")
         if len(node.arguments) not in range(arity[0], arity[1] + 1):
             raise ExpressionSyntaxError(f"function {node.name} has invalid arity")
-        if node.name in _AGGREGATES:
-            raise ExpressionSyntaxError("aggregate functions are unsupported")
 
 
 def bind_projection_expression(
