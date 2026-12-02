@@ -90,7 +90,6 @@ _FUNCTIONS = {"LOWER": (1, 1), "UPPER": (1, 1), "ABS": (1, 1), "ROUND": (1, 2)}
 _AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 _COMPARISONS = {"=", "!=", "<>", ">", ">=", "<", "<="}
 _BINARY_PRECEDENCE = {"+": 10, "-": 10, "*": 20, "/": 20, "%": 20}
-_COMPARISON_PRECEDENCE = 5
 _LINE_END = re.compile(r"[\r\n]")
 
 
