@@ -511,6 +511,13 @@ class PipelineNL2SQLGenerator:
                 executable_intent,
                 re.IGNORECASE,
             )
+        ) or bool(
+            re.search(r"\b(?:joined\s+with|joined\s+on)\b", executable_intent, re.IGNORECASE)
+            and re.search(
+                r"\b(?:where|whose)\b[^;]*?\bis\s+(?:not\s+)?null\b",
+                executable_intent,
+                re.IGNORECASE,
+            )
         )
         if projection_spans is not None and predicate_expression_requested:
             if len(re.findall(r"\bjoined\s+with\b", executable_intent, re.IGNORECASE)) > 1:

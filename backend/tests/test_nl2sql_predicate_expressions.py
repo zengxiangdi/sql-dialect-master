@@ -178,3 +178,30 @@ def test_predicate_expression_requires_schema(schema: SchemaContext) -> None:
     result = generate("show users where amount + 1 > 5", None)
     assert result.success is False
     assert result.sql is None
+
+
+def test_predicate_expression_is_null_placement(schema):
+    inner = generate(
+        "show users.status joined with orders where orders.amount is null",
+        schema,
+    )
+    assert "WHERE orders.amount IS NULL" in sql_body(inner)
+
+    not_null = generate(
+        "show users.status joined with orders where orders.amount is not null",
+        schema,
+    )
+    assert "WHERE orders.amount IS NOT NULL" in sql_body(not_null)
+
+    left = generate(
+        "show users.status left joined with orders where orders.amount is null",
+        schema,
+    )
+    assert "AND orders.amount IS NULL" in sql_body(left)
+    assert "WHERE orders.amount IS NULL" not in sql_body(left)
+
+    base = generate(
+        "show users.status left joined with orders where users.status is null",
+        schema,
+    )
+    assert "WHERE users.status IS NULL" in sql_body(base)
