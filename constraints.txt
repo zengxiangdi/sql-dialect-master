@@ -5,7 +5,7 @@ fastapi==0.165.0
 starlette==1.10.0
 # TestClient uses httpx2; runtime LLM requests continue to use httpx below.
 httpx2==2.16.2
-uvicorn==0.52.4
+uvicorn==0.55.0
 pydantic==2.14.4
 pydantic-settings==2.16.3
 httpx==0.28.1
