@@ -414,6 +414,51 @@ def bind_projection_expression(
     return bind(node)
 
 
+def bind_predicate_expression(
+    node: ExpressionNode,
+    resolve_column: Callable[[ColumnRef], tuple[str, str]],
+) -> ExpressionNode:
+    """Bind a comparison or NULL predicate and its scalar expression children."""
+    validate_function_allowlist(node)
+
+    def bind(value: ExpressionNode, allow_predicate: bool = False) -> ExpressionNode:
+        if isinstance(value, ColumnRef):
+            qualified_name, owner = resolve_column(value)
+            return replace(value, name=qualified_name, owner_set=frozenset({owner}))
+        if isinstance(value, Literal):
+            return value
+        if isinstance(value, Unary) and value.operator in {"+", "-"}:
+            operand = bind(value.operand, allow_predicate)
+            return replace(value, operand=operand, owner_set=operand.owner_set)
+        if isinstance(value, Binary) and value.operator in _BINARY_PRECEDENCE:
+            left = bind(value.left, allow_predicate)
+            right = bind(value.right, allow_predicate)
+            return replace(value, left=left, right=right, owner_set=_owners(left, right))
+        if isinstance(value, Function):
+            arguments = tuple(bind(argument, allow_predicate) for argument in value.arguments)
+            return replace(value, arguments=arguments, owner_set=_union(arguments))
+        if isinstance(value, Parenthesis):
+            expression = bind(value.expression, allow_predicate)
+            return replace(value, expression=expression, owner_set=expression.owner_set)
+        if isinstance(value, Comparison) and allow_predicate:
+            left = bind(value.left)
+            right = bind(value.right)
+            return replace(value, left=left, right=right, owner_set=_owners(left, right))
+        if isinstance(value, IsNull) and allow_predicate:
+            expression = bind(value.expression)
+            return replace(value, expression=expression, owner_set=expression.owner_set)
+        raise ExpressionSyntaxError("boolean expression is not a predicate leaf")
+
+    bound = bind(node, True)
+    if isinstance(bound, Parenthesis):
+        inner = bound.expression
+    else:
+        inner = bound
+    if not isinstance(inner, (Comparison, IsNull)):
+        raise ExpressionSyntaxError("predicate expression requires a comparison")
+    return bound
+
+
 def projection_expression_identity(node: ExpressionNode) -> tuple[object, ...]:
     """Identify a bound projection by its tree independently of source spans."""
     if isinstance(node, Parenthesis):
@@ -450,7 +495,10 @@ def _serialize(node: ExpressionNode, parent_precedence: int) -> str:
     if isinstance(node, Function):
         return f"{node.name.upper()}({', '.join(_serialize(arg, 0) for arg in node.arguments)})"
     if isinstance(node, IsNull):
-        return f"{_serialize(node.expression, 30)} IS {'NOT ' if node.negated else ''}NULL"
+        expression = _serialize(node.expression, 30)
+        if isinstance(node.expression, Binary):
+            expression = _serialize(node.expression, 0)
+        return f"{expression} IS {'NOT ' if node.negated else ''}NULL"
     if isinstance(node, Unary):
         operand = _serialize(node.operand, 30)
         # Separate adjacent signs so '--' cannot start a line comment.
@@ -484,7 +532,7 @@ def _normalize_string(value: str) -> str:
 __all__ = [
     "Binary", "ColumnRef", "Comparison", "ExpressionNode", "ExpressionSyntaxError",
     "ExpressionToken", "Function", "IsNull", "Literal", "Parenthesis", "Unary",
-    "bind_projection_expression", "collect_columns", "parse_expression", "parse_expression_span",
+    "bind_predicate_expression", "bind_projection_expression", "collect_columns", "parse_expression", "parse_expression_span",
     "projection_expression_identity", "serialize_expression",
     "tokenize_expression", "validate_expression_source", "validate_function_allowlist",
 ]
