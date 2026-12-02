@@ -8,7 +8,8 @@ later schema-aware stages can attach ownership without reparsing strings.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 MAX_EXPRESSION_TOKENS = 256
 MAX_EXPRESSION_DEPTH = 32
@@ -90,6 +91,54 @@ _AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 _COMPARISONS = {"=", "!=", "<>", ">", ">=", "<", "<="}
 _BINARY_PRECEDENCE = {"+": 10, "-": 10, "*": 20, "/": 20, "%": 20}
 _COMPARISON_PRECEDENCE = 5
+_LINE_END = re.compile(r"[\r\n]")
+
+
+def _comment_end(text: str, start: int) -> int | None:
+    if text.startswith("--", start):
+        newline = _LINE_END.search(text, start + 2)
+        return newline.end() if newline is not None else len(text)
+    if text.startswith("/*", start):
+        close = text.find("*/", start + 2)
+        if close == -1:
+            raise ExpressionSyntaxError("unterminated comment")
+        return close + 2
+    return None
+
+
+def _quoted_end(text: str, start: int, *, allow_backslash: bool = False) -> int:
+    quote = text[start]
+    index = start + 1
+    while index < len(text):
+        if text[index] == quote:
+            if text.startswith(quote * 2, index):
+                index += 2
+                continue
+            return index + 1
+        if text[index] == "\\":
+            if not allow_backslash:
+                raise ExpressionSyntaxError("backslashes in expression literals are unsupported")
+            if quote == "'":
+                index += 2
+                continue
+        index += 1
+    raise ExpressionSyntaxError("unterminated string literal")
+
+
+def validate_expression_source(text: str) -> None:
+    """Check lexical boundaries across a prompt that uses an expression projection."""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == ";":
+            raise ExpressionSyntaxError("statement separators are unsupported")
+        comment_end = _comment_end(text, index)
+        if comment_end is not None:
+            index = comment_end
+        elif char in "'\"":
+            index = _quoted_end(text, index, allow_backslash=True)
+        else:
+            index += 1
 
 
 def tokenize_expression(text: str, base_offset: int = 0) -> list[ExpressionToken]:
@@ -104,34 +153,15 @@ def tokenize_expression(text: str, base_offset: int = 0) -> list[ExpressionToken
             continue
         if char == ";":
             raise ExpressionSyntaxError("statement separators are unsupported")
-        if text.startswith("--", index):
-            newline = text.find("\n", index + 2)
-            index = length if newline < 0 else newline + 1
+        comment_end = _comment_end(text, index)
+        if comment_end is not None:
+            index = comment_end
             continue
-        if text.startswith("/*", index):
-            close = text.find("*/", index + 2)
-            if close < 0:
-                raise ExpressionSyntaxError("unterminated comment")
-            index = close + 2
-            continue
+        if len(tokens) >= MAX_EXPRESSION_TOKENS - 1:
+            raise ExpressionSyntaxError("expression token limit exceeded")
         if char == "'":
             start = index
-            index += 1
-            closed = False
-            while index < length:
-                if text[index] == "'":
-                    if index + 1 < length and text[index + 1] == "'":
-                        index += 2
-                        continue
-                    index += 1
-                    closed = True
-                    break
-                if text[index] == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                index += 1
-            if not closed:
-                raise ExpressionSyntaxError("unterminated string literal")
+            index = _quoted_end(text, index)
             tokens.append(ExpressionToken("STRING", text[start:index], base_offset + start, base_offset + index))
             continue
         if char == '"':
@@ -162,8 +192,6 @@ def tokenize_expression(text: str, base_offset: int = 0) -> list[ExpressionToken
             index += 1
             continue
         raise ExpressionSyntaxError(f"unsupported character {char!r}")
-    if len(tokens) >= MAX_EXPRESSION_TOKENS:
-        raise ExpressionSyntaxError("expression token limit exceeded")
     tokens.append(ExpressionToken("EOF", "", base_offset + length, base_offset + length))
     return tokens
 
@@ -196,10 +224,25 @@ class _Parser:
             raise ExpressionSyntaxError("expression node limit exceeded")
         return value
 
+    def parse_nested(self, parse: Callable[[], ExpressionNode]) -> ExpressionNode:
+        self.depth += 1
+        if self.depth > MAX_EXPRESSION_DEPTH:
+            raise ExpressionSyntaxError("expression nesting limit exceeded")
+        result = parse()
+        self.depth -= 1
+        return result
+
     def parse(self) -> ExpressionNode:
         result = self.parse_boolean()
         if self.current().kind != "EOF":
             raise ExpressionSyntaxError("trailing expression text")
+        # Left-associative operator chains grow the AST without parser recursion.
+        pending = [(result, 0)]
+        while pending:
+            node, depth = pending.pop()
+            if depth > MAX_EXPRESSION_DEPTH:
+                raise ExpressionSyntaxError("expression nesting limit exceeded")
+            pending.extend((child, depth + 1) for child in _children(node))
         return result
 
     def parse_boolean(self) -> ExpressionNode:
@@ -221,7 +264,7 @@ class _Parser:
     def parse_not(self) -> ExpressionNode:
         if self.current().kind == "IDENT" and self.current().text.casefold() == "not":
             start = self.take().start
-            operand = self.parse_not()
+            operand = self.parse_nested(self.parse_not)
             return self.node(Unary("unary", start, operand.end, operand.owner_set, "NOT", operand))
         return self.parse_comparison()
 
@@ -257,20 +300,16 @@ class _Parser:
     def parse_unary(self) -> ExpressionNode:
         if self.current().kind == "OP" and self.current().text in "+-":
             token = self.take()
-            operand = self.parse_unary()
+            operand = self.parse_nested(self.parse_unary)
             return self.node(Unary("unary", token.start, operand.end, operand.owner_set, token.text, operand))
         return self.parse_primary()
 
     def parse_primary(self) -> ExpressionNode:
         token = self.current()
         if token.kind == "LPAREN":
-            self.depth += 1
-            if self.depth > MAX_EXPRESSION_DEPTH:
-                raise ExpressionSyntaxError("expression nesting limit exceeded")
             start = self.take().start
-            expression = self.parse_boolean()
+            expression = self.parse_nested(self.parse_boolean)
             close = self.expect("RPAREN")
-            self.depth -= 1
             return self.node(Parenthesis("parenthesis", start, close.end, expression.owner_set, expression))
         if token.kind == "STRING":
             self.take()
@@ -288,7 +327,7 @@ class _Parser:
                 args: list[ExpressionNode] = []
                 if self.current().kind != "RPAREN":
                     while True:
-                        args.append(self.parse_boolean())
+                        args.append(self.parse_nested(self.parse_boolean))
                         if self.current().kind != "COMMA":
                             break
                         self.take()
@@ -348,6 +387,59 @@ def validate_function_allowlist(node: ExpressionNode) -> None:
             raise ExpressionSyntaxError("aggregate functions are unsupported")
 
 
+def bind_projection_expression(
+    node: ExpressionNode,
+    resolve_column: Callable[[ColumnRef], tuple[str, str]],
+) -> ExpressionNode:
+    """Bind column names and propagate canonical owners through a scalar projection."""
+    validate_function_allowlist(node)
+
+    def bind(value: ExpressionNode) -> ExpressionNode:
+        if isinstance(value, ColumnRef):
+            qualified_name, owner = resolve_column(value)
+            return replace(value, name=qualified_name, owner_set=frozenset({owner}))
+        if isinstance(value, Literal):
+            return value
+        if isinstance(value, Unary) and value.operator in {"+", "-"}:
+            operand = bind(value.operand)
+            return replace(value, operand=operand, owner_set=operand.owner_set)
+        if isinstance(value, Binary) and value.operator in _BINARY_PRECEDENCE:
+            left = bind(value.left)
+            right = bind(value.right)
+            return replace(value, left=left, right=right, owner_set=_owners(left, right))
+        if isinstance(value, Function):
+            arguments = tuple(bind(argument) for argument in value.arguments)
+            return replace(value, arguments=arguments, owner_set=_union(arguments))
+        if isinstance(value, Parenthesis):
+            expression = bind(value.expression)
+            return replace(value, expression=expression, owner_set=expression.owner_set)
+        raise ExpressionSyntaxError("unsupported projection expression")
+
+    return bind(node)
+
+
+def projection_expression_identity(node: ExpressionNode) -> tuple[object, ...]:
+    """Identify a bound projection by its tree independently of source spans."""
+    if isinstance(node, Parenthesis):
+        return projection_expression_identity(node.expression)
+    if isinstance(node, ColumnRef):
+        return (node.kind, node.name.casefold())
+    if isinstance(node, Literal):
+        return (node.kind, node.literal_kind, node.value)
+    if isinstance(node, Unary):
+        return (node.kind, node.operator, projection_expression_identity(node.operand))
+    if isinstance(node, Binary):
+        return (
+            node.kind,
+            node.operator,
+            projection_expression_identity(node.left),
+            projection_expression_identity(node.right),
+        )
+    if isinstance(node, Function):
+        return (node.kind, node.name, tuple(projection_expression_identity(arg) for arg in node.arguments))
+    raise ExpressionSyntaxError("unsupported projection expression")
+
+
 def serialize_expression(node: ExpressionNode) -> str:
     return _serialize(node, 0)
 
@@ -364,7 +456,10 @@ def _serialize(node: ExpressionNode, parent_precedence: int) -> str:
     if isinstance(node, IsNull):
         return f"{_serialize(node.expression, 30)} IS {'NOT ' if node.negated else ''}NULL"
     if isinstance(node, Unary):
-        value = f"{node.operator} {_serialize(node.operand, 30)}" if node.operator == "NOT" else f"{node.operator}{_serialize(node.operand, 30)}"
+        operand = _serialize(node.operand, 30)
+        # Separate adjacent signs so '--' cannot start a line comment.
+        separator = " " if node.operator == "NOT" or operand.startswith(("+", "-")) else ""
+        value = f"{node.operator}{separator}{operand}"
     elif isinstance(node, Comparison):
         value = f"{_serialize(node.left, 5)} {node.operator} {_serialize(node.right, 5)}"
     elif isinstance(node, Binary):
@@ -393,6 +488,7 @@ def _normalize_string(value: str) -> str:
 __all__ = [
     "Binary", "ColumnRef", "Comparison", "ExpressionNode", "ExpressionSyntaxError",
     "ExpressionToken", "Function", "IsNull", "Literal", "Parenthesis", "Unary",
-    "collect_columns", "parse_expression", "parse_expression_span", "serialize_expression",
-    "tokenize_expression", "validate_function_allowlist",
+    "bind_projection_expression", "collect_columns", "parse_expression", "parse_expression_span",
+    "projection_expression_identity", "serialize_expression",
+    "tokenize_expression", "validate_expression_source", "validate_function_allowlist",
 ]
