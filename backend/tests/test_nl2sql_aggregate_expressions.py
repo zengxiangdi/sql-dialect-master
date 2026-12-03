@@ -54,6 +54,67 @@ def test_aggregate_expression_nested_functions_in_direct_join(schema: SchemaCont
     )
 
 
+def test_left_no_alias_projection_expression_uses_canonical_qualifier(schema: SchemaContext) -> None:
+    result = generate(
+        "show orders.amount + 1 left joined with orders left joined with shipments", schema,
+    )
+    assert sql_body(result) == (
+        "SELECT orders.amount + 1\n"
+        "FROM users\n"
+        "LEFT JOIN orders ON users.id = orders.user_id\n"
+        "LEFT JOIN shipments ON orders.id = shipments.order_id"
+    )
+
+
+def test_left_no_alias_aggregate_expression_uses_canonical_qualifier(schema: SchemaContext) -> None:
+    result = generate(
+        "show sum(orders.amount * 1.2) left joined with orders left joined with shipments", schema,
+    )
+    assert sql_body(result) == (
+        "SELECT SUM(orders.amount * 1.2)\n"
+        "FROM users\n"
+        "LEFT JOIN orders ON users.id = orders.user_id\n"
+        "LEFT JOIN shipments ON orders.id = shipments.order_id"
+    )
+
+
+def test_left_no_alias_group_expression_uses_canonical_qualifier(schema: SchemaContext) -> None:
+    result = generate(
+        "show lower(orders.status) and count left joined with orders left joined with shipments "
+        "group by lower(orders.status)", schema,
+    )
+    assert sql_body(result) == (
+        "SELECT LOWER(orders.status), COUNT(*) AS count\n"
+        "FROM users\n"
+        "LEFT JOIN orders ON users.id = orders.user_id\n"
+        "LEFT JOIN shipments ON orders.id = shipments.order_id\n"
+        "GROUP BY LOWER(orders.status)"
+    )
+
+
+def test_left_no_alias_order_expression_uses_canonical_qualifier(schema: SchemaContext) -> None:
+    result = generate(
+        "show orders.amount + 1 left joined with orders left joined with shipments "
+        "order by orders.amount + 1 desc", schema,
+    )
+    assert sql_body(result).endswith("ORDER BY orders.amount + 1 DESC")
+
+
+def test_left_base_expression_without_alias_regression(schema: SchemaContext) -> None:
+    result = generate(
+        "show lower(users.status) left joined with orders left joined with shipments", schema,
+    )
+    assert result.success
+
+
+def test_left_cross_owner_expression_without_alias_stays_fail_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id + orders.amount left joined with orders left joined with shipments", schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
 def test_group_projection_identity_uses_bound_expression(schema: SchemaContext) -> None:
     result = generate(
         "show orders.amount + 1 joined with orders joined with shipments group by (AMOUNT + 1)", schema,

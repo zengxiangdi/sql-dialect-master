@@ -3866,6 +3866,16 @@ class PipelineNL2SQLGenerator:
             if len(predecessors) != 1:
                 raise SchemaValidationError("physical chain base is ambiguous")
             base = predecessors[0]
+        elif expression_query:
+            predecessors = [
+                candidate
+                for candidate in schema.tables
+                if candidate.key not in chain_name_keys
+                and len(schema.relationship_candidates(candidate.name, names[0])) == 1
+            ]
+            if len(predecessors) != 1:
+                raise SchemaValidationError("physical chain base is ambiguous")
+            base = predecessors[0]
         else:
             raise SchemaValidationError("LEFT physical chain requires an explicit base table")
         names.insert(0, base.name)
