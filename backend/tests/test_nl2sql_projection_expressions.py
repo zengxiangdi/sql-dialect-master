@@ -211,8 +211,6 @@ def test_projection_expression_rejects_unsupported_segments(projection: str, sch
     "show lower(users.status) left joined with orders joined with shipments",
     "show lower(users.status) joined with orders joined with shipments joined with packages joined with items",
     "show lower(users.status) from users as u joined with orders as o",
-    "show lower(users.status) joined with orders joined with shipments group by lower(users.status)",
-    "show lower(users.status) joined with orders joined with shipments order by lower(users.status)",
     "show lower(users.status) joined with orders joined with shipments where orders.amount + 1 > 5",
     "show lower(users.status) left joined with orders left joined with shipments where orders.amount + 1 > 5",
     "show lower(users.status) and count orders per user joined with orders joined with shipments",

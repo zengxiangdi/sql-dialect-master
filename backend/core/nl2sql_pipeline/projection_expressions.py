@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from .scanner import mask_nl2sql_non_executable
 
@@ -26,9 +27,33 @@ _WILDCARD = re.compile(
     r"(?:all(?:\s+columns)?|\*|[A-Za-z_][A-Za-z0-9_$]*\.\*)\s*$",
     re.IGNORECASE,
 )
+_AGGREGATE_START = re.compile(r"(?<![\w$.])(?:count|sum|avg|min|max)\s*\(", re.IGNORECASE)
+_COLUMN = r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*"
+_SIMPLE_AGGREGATE = re.compile(
+    rf"(?:count\s*\(\s*\*\s*\)|(?:count|sum|avg|min|max)\s*\(\s*{_COLUMN}\s*\))"
+    rf"(?:\s+as\s+{_COLUMN})?",
+    re.IGNORECASE,
+)
+_ORDER_DIRECTION = re.compile(r"\s+(?:asc(?:ending)?|desc(?:ending)?)\s*$", re.IGNORECASE)
+_CLAUSE_BOUNDARY = re.compile(
+    r"(?<![\w$.])(?:(?P<group_by>group(?:ed)?\s+by)|(?P<order_by>(?:order(?:ed)?|sort(?:ed)?)\s+by)|"
+    r"(?:where|whose|having|limit|top\s+\d+|offset|fetch|union|intersect|except))(?![\w$.])",
+    re.IGNORECASE,
+)
 
 
-def _top_level_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
+@dataclass(frozen=True)
+class AggregateExpressionClauses:
+    """Source spans of the terms in a structured SELECT, GROUP BY, and ORDER BY."""
+
+    projection: tuple[tuple[int, int], ...]
+    group_by: tuple[tuple[int, int], ...]
+    order_by: tuple[tuple[int, int], ...]
+
+
+def _top_level_ranges(
+    text: str, start: int, end: int, *, keep_empty: bool = False,
+) -> list[tuple[int, int]]:
     """Split a projection list on top-level comma and natural-language AND."""
     ranges: list[tuple[int, int]] = []
     depth = 0
@@ -43,7 +68,7 @@ def _top_level_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
             if depth < 0:
                 return []
         if depth == 0 and char == ",":
-            if segment_start < index:
+            if keep_empty or segment_start < index:
                 ranges.append((segment_start, index))
             segment_start = index + 1
             index += 1
@@ -52,7 +77,7 @@ def _top_level_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
             before = text[index - 1] if index > start else " "
             after = text[index + 3] if index + 3 < end else " "
             if not (before.isalnum() or before in "_$.") and not (after.isalnum() or after in "_$"):
-                if segment_start < index:
+                if keep_empty or segment_start < index:
                     ranges.append((segment_start, index))
                 segment_start = index + 3
                 index += 3
@@ -60,7 +85,7 @@ def _top_level_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
         index += 1
     if depth != 0:
         return []
-    if segment_start < end:
+    if keep_empty or segment_start < end:
         ranges.append((segment_start, end))
     return ranges
 
@@ -135,4 +160,94 @@ def find_projection_expressions(text: str, executable: str | None = None) -> tup
     return None
 
 
-__all__ = ["find_projection_expressions"]
+def _top_level_clause_matches(executable: str) -> list[re.Match[str]]:
+    matches: list[re.Match[str]] = []
+    depth = 0
+    for index, character in enumerate(executable):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            match = _CLAUSE_BOUNDARY.match(executable, index)
+            if match is not None:
+                matches.append(match)
+    return matches
+
+
+def find_aggregate_expression_clauses(
+    text: str,
+    executable: str,
+    projection_spans: tuple[tuple[int, int], ...] | None,
+) -> AggregateExpressionClauses | None:
+    """Find expression clauses while retaining the original source offsets."""
+    window = _projection_window(text, executable)
+    if window is None and _AGGREGATE_START.match(executable.lstrip()):
+        synthetic = "show " + executable
+        bare_window = _projection_window(text, synthetic)
+        if bare_window is not None:
+            window = (0, bare_window[1] - len("show "))
+
+    projection = () if window is None else tuple(
+        _top_level_ranges(executable, *window, keep_empty=True)
+    )
+    projection_text = "" if window is None else executable[window[0]:window[1]]
+    complex_aggregate = bool(_AGGREGATE_START.search(projection_text)) and (
+        not projection or any(
+            _AGGREGATE_START.search(executable[left:right])
+            and not _SIMPLE_AGGREGATE.fullmatch(executable[left:right].strip())
+            for left, right in projection
+        )
+    )
+    physical_join = bool(re.search(r"\bjoined\s+(?:with|on)\b", executable, re.IGNORECASE))
+    boundaries = _top_level_clause_matches(executable)
+    clause_spans: dict[str, tuple[tuple[int, int], ...]] = {}
+    seen_clauses: set[str] = set()
+    invalid = False
+    clause_expression = False
+    for index, match in enumerate(boundaries):
+        clause_name = match.lastgroup
+        if clause_name is None:
+            continue
+        end = boundaries[index + 1].start() if index + 1 < len(boundaries) else len(text)
+        spans = tuple(_top_level_ranges(executable, match.end(), end, keep_empty=True))
+        invalid |= not spans or clause_name in seen_clauses
+        seen_clauses.add(clause_name)
+        clause_spans[clause_name] = spans
+        for left, right in spans or ((match.end(), end),):
+            raw = text[left:right]
+            item = executable[left:right].strip()
+            invalid |= not raw.strip()
+            if clause_name == "order_by":
+                item = _ORDER_DIRECTION.sub("", item)
+                if re.fullmatch(r"count\s*\(\s*\*\s*\)", item, re.IGNORECASE):
+                    clause_expression |= physical_join
+                    continue
+                if not physical_join and re.fullmatch(
+                    rf"count\s*\(\s*distinct\s+{_COLUMN}\s*\)", item, re.IGNORECASE,
+                ):
+                    continue
+            clause_expression |= bool(
+                re.search(r"[+\-*/%<>=()]", item)
+                or re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+|null)", item, re.IGNORECASE)
+                or re.match(r"\s*(?:(?:date|interval)\s+)?'", raw, re.IGNORECASE)
+                or re.match(r"case\s+when\b", item, re.IGNORECASE)
+            )
+
+    grouped_projection = "group_by" in seen_clauses and projection_spans is not None and any(
+        not _SIMPLE_AGGREGATE.fullmatch(executable[left:right].strip())
+        and _has_expression_shape(executable[left:right])
+        for left, right in projection
+    )
+    if not (complex_aggregate or clause_expression or grouped_projection):
+        return None
+    if invalid or (window is not None and not projection):
+        raise ValueError("aggregate expression clauses are malformed")
+    return AggregateExpressionClauses(
+        projection=projection,
+        group_by=clause_spans.get("group_by", ()),
+        order_by=clause_spans.get("order_by", ()),
+    )
+
+
+__all__ = ["AggregateExpressionClauses", "find_aggregate_expression_clauses", "find_projection_expressions"]

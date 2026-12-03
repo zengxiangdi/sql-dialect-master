@@ -50,6 +50,10 @@ from ..nl2sql_schema import (
 from ..p1_sql_scanner import mask_non_executable
 from ..sql_statements import parse_single_sql
 from . import ir as _nl2sql_ir
+from .aggregate_expressions import (
+    BoundAggregateQuery,
+    resolve_aggregate_expression_clauses,
+)
 from .aggregations import extract_aggregations as _pipeline_extract_aggregations
 from .clause_extract import (
     check_distinct as _pipeline_check_distinct,
@@ -86,7 +90,11 @@ from .intent import (
 from .models import NL2SQLResult
 from .predicates import extract_conditions as _extract_conditions_enhanced_impl
 from .predicates import parse_predicate_tree
-from .projection_expressions import find_projection_expressions
+from .projection_expressions import (
+    AggregateExpressionClauses,
+    find_aggregate_expression_clauses,
+    find_projection_expressions,
+)
 from .renderer import add_limit as _add_limit_impl
 from .renderer import render_sql as _render_sql_impl
 from .resolution import (
@@ -505,6 +513,12 @@ class PipelineNL2SQLGenerator:
             )
 
         projection_spans = find_projection_expressions(text, executable_intent)
+        try:
+            aggregate_clauses = find_aggregate_expression_clauses(text, executable_intent, projection_spans)
+        except ValueError:
+            return self._schema_failure(text, dialect, "Invalid aggregate, grouping, or ordering expression.")
+        if aggregate_clauses is not None and schema is None:
+            return self._schema_failure(text, dialect, "Aggregate and clause expressions require schema-aware joins.")
         predicate_expression_requested = bool(
             re.search(
                 r"\b(?:where|whose)\b[^;]*?(?:[+*/%]|\b(?:lower|upper|abs|round)\s*\()",
@@ -519,7 +533,7 @@ class PipelineNL2SQLGenerator:
                 re.IGNORECASE,
             )
         )
-        if projection_spans is not None and predicate_expression_requested:
+        if aggregate_clauses is None and projection_spans is not None and predicate_expression_requested:
             if len(re.findall(r"\bjoined\s+with\b", executable_intent, re.IGNORECASE)) > 1:
                 return self._schema_failure(
                     text, dialect, "Projection and predicate expressions cannot be combined across multi-hop chains."
@@ -546,6 +560,7 @@ class PipelineNL2SQLGenerator:
                 schema,
                 projection_spans=projection_spans,
                 predicate_expression_requested=predicate_expression_requested,
+                aggregate_clauses=aggregate_clauses,
             )
 
         # The legacy no-schema parser does not retain unary NOT or NOT
@@ -3699,6 +3714,7 @@ class PipelineNL2SQLGenerator:
         schema: SchemaContext,
         *,
         projection_expressions: bool = False,
+        aggregate_expressions: bool = False,
     ) -> tuple[SchemaTableContext, list[dict], tuple[int, int]] | None:
         """Resolve an explicit linear INNER or uniform LEFT join chain."""
         executable = mask_nl2sql_non_executable(text)
@@ -3729,7 +3745,8 @@ class PipelineNL2SQLGenerator:
         edge_matches = list(re.finditer(edge_text, chain_match.group(1), re.IGNORECASE))
         if len(edge_matches) not in {1, 2, 3}:
             raise SchemaValidationError("physical join chain must contain one to three edges")
-        if len(edge_matches) == 1 and edge_matches[0].group(3) is None and not projection_expressions:
+        expression_query = projection_expressions or aggregate_expressions
+        if len(edge_matches) == 1 and edge_matches[0].group(3) is None and not expression_query:
             # Preserve the existing direct one-edge path when no alias is used.
             return None
         edge_kinds = [
@@ -3741,10 +3758,10 @@ class PipelineNL2SQLGenerator:
         chain_kind = edge_kinds[0]
         if chain_kind not in {"INNER", "LEFT", "RIGHT"}:
             raise SchemaValidationError("physical join chain kind is unsupported")
-        if projection_expressions and chain_kind == "RIGHT":
-            raise SchemaValidationError("RIGHT join projection expressions are unsupported")
+        if expression_query and chain_kind == "RIGHT":
+            raise SchemaValidationError("RIGHT join expressions are unsupported")
         if chain_kind == "INNER" and any(match.group(1) for match in edge_matches) and not (
-            projection_expressions and len(edge_matches) == 1
+            expression_query and len(edge_matches) == 1
         ):
             raise SchemaValidationError("explicit INNER physical chain syntax is unsupported")
         tail_start = chain_start + chain_match.end()
@@ -3773,7 +3790,9 @@ class PipelineNL2SQLGenerator:
             before_without_base_alias,
             flags=re.IGNORECASE,
         )
-        if re.search(r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", projection_alias_text, re.IGNORECASE):
+        if not aggregate_expressions and re.search(
+            r"\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", projection_alias_text, re.IGNORECASE,
+        ):
             raise SchemaValidationError("physical chain column aliases are unsupported")
         if re.search(r"\b(?:where|whose|group(?:ed)?\s+by|order(?:ed)?\s+by)\b[^\n]*\bas\s+[A-Za-z_][A-Za-z0-9_$]*\b", executable[tail_start:], re.IGNORECASE):
             raise SchemaValidationError("column aliases are only allowed in projection")
@@ -3802,6 +3821,12 @@ class PipelineNL2SQLGenerator:
             if not before_mentions:
                 raise SchemaValidationError("physical join chain has no base")
         chain_name_keys = {name.casefold() for name in names}
+        explicit_from = re.search(
+            r"\bfrom\s+([A-Za-z_][A-Za-z0-9_$.]*)", before, re.IGNORECASE,
+        ) if aggregate_expressions else None
+        from_candidates = schema.table_candidates(explicit_from[1]) if explicit_from else ()
+        if explicit_from and (len(from_candidates) != 1 or from_candidates[0].key in chain_name_keys):
+            raise SchemaValidationError("physical chain FROM table is invalid")
         if len(before_mentions) > 1:
             wildcard_base_syntax = re.search(
                 r"\b(?:show|select)\s+(?:(?:distinct|unique)\s+)?(?:all(?:\s+columns)?|\*)\s+"
@@ -3812,7 +3837,7 @@ class PipelineNL2SQLGenerator:
             for mention in before_mentions:
                 if mention.key in chain_name_keys:
                     continue
-                if wildcard_base_syntax:
+                if wildcard_base_syntax or from_candidates and mention.key == from_candidates[0].key:
                     continue
                 if re.search(rf"\b{re.escape(mention.name)}\.", before, re.IGNORECASE) is None:
                     raise SchemaValidationError("physical chain base mentions are not qualified")
@@ -3838,6 +3863,16 @@ class PipelineNL2SQLGenerator:
                         for edge in schema.relationships
                     )
                 ]
+            if len(predecessors) != 1:
+                raise SchemaValidationError("physical chain base is ambiguous")
+            base = predecessors[0]
+        elif expression_query:
+            predecessors = [
+                candidate
+                for candidate in schema.tables
+                if candidate.key not in chain_name_keys
+                and len(schema.relationship_candidates(candidate.name, names[0])) == 1
+            ]
             if len(predecessors) != 1:
                 raise SchemaValidationError("physical chain base is ambiguous")
             base = predecessors[0]
@@ -4174,9 +4209,11 @@ class PipelineNL2SQLGenerator:
         *,
         projection_spans: tuple[tuple[int, int], ...] | None = None,
         predicate_expression_requested: bool = False,
+        aggregate_clauses: AggregateExpressionClauses | None = None,
     ) -> NL2SQLResult:
         """Generate through the enhanced path with strict schema resolution."""
         try:
+            aggregate_bound: BoundAggregateQuery | None = None
             executable_text = mask_nl2sql_non_executable(text)
             zero_count_intent = self._schema_has_zero_count_intent(text)
             unique_whose_scope = bool(self._schema_unique_count_spans(text, ("count", None)))
@@ -4185,6 +4222,20 @@ class PipelineNL2SQLGenerator:
                 executable_text,
                 re.IGNORECASE,
             ) is not None
+            if aggregate_clauses is not None:
+                validate_expression_source(text)
+                if (
+                    column_hints
+                    or zero_count_intent
+                    or unique_whose_scope
+                    or re.search(
+                        r"(?<![\w$.])(?:exists|union|intersect|except|having|over|using|"
+                        r"who\s+(?:have|has)|without)(?![\w$.])",
+                        executable_text, re.IGNORECASE,
+                    )
+                ):
+                    raise SchemaValidationError("aggregate and clause expressions conflict with another query shape")
+                projection_spans = None
             if projection_spans is not None and predicate_expression_requested:
                 projection_spans = None
             if predicate_expression_requested:
@@ -4216,9 +4267,9 @@ class PipelineNL2SQLGenerator:
                 text, table_hint, schema
             )
             physical_chain_resolution = None
-            if joined_on_resolution is not None and any(
-                join.get("alias") or join.get("subject_alias")
-                for join in joined_on_resolution[1]
+            if joined_on_resolution is not None and (
+                aggregate_clauses is not None
+                or any(join.get("alias") or join.get("subject_alias") for join in joined_on_resolution[1])
             ):
                 # Reuse the alias-aware chain ownership path instead of the
                 # canonical direct joined-on resolver.
@@ -4230,7 +4281,14 @@ class PipelineNL2SQLGenerator:
             if joined_on_resolution is None and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     text, table_hint, schema, projection_expressions=projection_spans is not None,
+                    aggregate_expressions=aggregate_clauses is not None,
                 )
+            if aggregate_clauses is not None and (
+                physical_chain_resolution is None
+                or any(join["type"] not in {"INNER", "LEFT"} for join in physical_chain_resolution[1])
+                or re.search(r"\bright\s+joined\b", executable_text, re.IGNORECASE)
+            ):
+                raise SchemaValidationError("aggregate and clause expressions require INNER or LEFT physical joins")
             if predicate_expression_requested and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     text, table_hint, schema, projection_expressions=True,
@@ -4416,7 +4474,9 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("too many whose predicates for this shape")
             condition_text = text_lower
             condition_original = text
-            if projection_spans is not None:
+            if aggregate_bound is not None:
+                pass
+            elif projection_spans is not None:
                 condition_text = self._schema_mask_spans(condition_text, projection_spans)
                 condition_original = self._schema_mask_spans(condition_original, projection_spans)
             if joined_on_span is not None:
@@ -4469,7 +4529,37 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError(
                     "zero-count requests require a unique-count path and group label"
                 )
-            if projection_spans is not None:
+            if aggregate_clauses is not None:
+                chain_tables = self._schema_chain_tables(table_context, joins, schema)
+
+                def resolve_aggregate_column(column: ColumnRef) -> tuple[str, str]:
+                    owner, canonical = self._schema_chain_resolve_column(
+                        column.name.split("."), chain_tables, schema,
+                    )
+                    return f"{owner.name}.{canonical}", owner.name
+
+                def expand_aggregate_wildcards(
+                    spans: tuple[tuple[int, int], ...],
+                ) -> list[str]:
+                    selected = {item.key for item in chain_tables}
+                    if not spans:
+                        raise SchemaValidationError("aggregate wildcard has no source")
+                    return self._schema_expand_chain_wildcards(chain_tables, selected)
+
+                aggregate_bound = resolve_aggregate_expression_clauses(
+                    text,
+                    executable_text,
+                    aggregate_clauses,
+                    resolve_aggregate_column,
+                    expand_aggregate_wildcards,
+                    left_join=bool(joins and joins[0].get("type") == "LEFT"),
+                    distinct=self._check_distinct(executable_text),
+                    table_qualifiers={item.name.casefold() for item in chain_tables},
+                )
+                columns = aggregate_bound.columns
+            if aggregate_bound is not None:
+                pass
+            elif projection_spans is not None:
                 columns = self._schema_resolve_projection_expressions(
                     text, executable_text, projection_spans, table_context, schema, joins,
                 )
@@ -4614,10 +4704,13 @@ class PipelineNL2SQLGenerator:
             aggregations = self._schema_extract_aggregations(
                 metric_text, table_context, schema, count_metric
             )
+            if aggregate_bound is not None:
+                aggregations = aggregate_bound.aggregations
             if physical_chain_resolution is not None:
-                aggregations = self._schema_resolve_chain_aggregations(
-                    aggregations, metric_text, table_context, schema, joins
-                )
+                if aggregate_bound is None:
+                    aggregations = self._schema_resolve_chain_aggregations(
+                        aggregations, metric_text, table_context, schema, joins
+                    )
                 if columns == ["*"] and not aggregations:
                     raise SchemaValidationError(
                         "multi-hop physical chains require explicit base-table projection"
@@ -4640,7 +4733,9 @@ class PipelineNL2SQLGenerator:
                     )
             projection_columns = columns
             group_by = (
-                []
+                aggregate_bound.group_by
+                if aggregate_bound is not None
+                else []
                 if multihop_unique_resolution is not None
                 else [label_group_column]
                 if label_resolution is not None
@@ -4657,7 +4752,7 @@ class PipelineNL2SQLGenerator:
                     aggregations,
                 )
             )
-            if physical_chain_resolution is not None:
+            if physical_chain_resolution is not None and aggregate_bound is None:
                 group_match = re.search(r"\bgroup(?:ed)?\s+by\b(.+?)(?=\border(?:ed)?\s+by\b|\blimit\b|\btop\s+\d+\b|$)", group_source_text, re.IGNORECASE)
                 group_clause = group_match.group(1) if group_match else ""
                 for column in group_by:
@@ -4796,7 +4891,7 @@ class PipelineNL2SQLGenerator:
                     if label_resolution is None:
                         label_resolution = self._schema_resolve_chinese_group_label(executable_text, schema)
                 chain_has_explicit_ordering = (
-                    re.search(r"\b(?:order(?:ed)?|sort(?:ed)?)\s+by\b", group_source_text, re.IGNORECASE)
+                    aggregate_bound is None and re.search(r"\b(?:order(?:ed)?|sort(?:ed)?)\s+by\b", group_source_text, re.IGNORECASE)
                     is not None
                     if physical_chain_resolution is not None
                     else self._schema_has_explicit_ordering(group_source_text)
@@ -4849,13 +4944,15 @@ class PipelineNL2SQLGenerator:
                         )
                         for column, direction in ordering_candidates
                     ]
-            if path_distinct_count_plan is None and len(ordering_candidates) > 1 and (
+            if aggregate_bound is not None:
+                ordering_candidates = aggregate_bound.orderings
+            if aggregate_bound is None and path_distinct_count_plan is None and len(ordering_candidates) > 1 and (
                 group_by or aggregations or label_resolution is not None
             ):
                 raise SchemaValidationError(
                     "multi-column ORDER BY combinations are unsupported"
                 )
-            if path_distinct_count_plan is None and len(ordering_candidates) > 1 and distinct:
+            if aggregate_bound is None and path_distinct_count_plan is None and len(ordering_candidates) > 1 and distinct:
                 if columns == ["*"]:
                     raise SchemaValidationError(
                         "DISTINCT * cannot be combined with multi-column ORDER BY"
@@ -4878,7 +4975,7 @@ class PipelineNL2SQLGenerator:
                 if path_distinct_count_plan is None and len(ordering_candidates) > 1
                 else None
             )
-            if physical_chain_resolution is not None and ordering_candidates and ordering is None:
+            if physical_chain_resolution is not None and ordering_candidates and ordering is None and aggregate_bound is None:
                 ordering = ordering_candidates[0]
                 orderings = None
             if unique_count_intent and not group_by and path_distinct_count_plan is None:
