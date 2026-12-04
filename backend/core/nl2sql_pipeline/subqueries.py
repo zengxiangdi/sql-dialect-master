@@ -15,6 +15,7 @@ from .expressions import (
     Unary,
     parse_expression_span,
     serialize_expression,
+    validate_function_allowlist,
 )
 from .scanner import mask_nl2sql_non_executable
 
@@ -137,6 +138,10 @@ def _validate_scalar(text: str, start: int, end: int) -> ExpressionNode:
         node = parse_expression_span(text, start, end)
     except ExpressionSyntaxError as exc:
         raise _fail("unsupported scalar expression") from exc
+    try:
+        validate_function_allowlist(node)
+    except ExpressionSyntaxError as exc:
+        raise _fail("unsupported or disallowed scalar function") from exc
     if _has_boolean_node(node):
         raise _fail("boolean expression is not scalar")
     return node
@@ -156,6 +161,88 @@ def _top_level_comparison(text: str, start: int, end: int) -> tuple[int, int] | 
             if match is not None:
                 return match.start(), match.end()
     return None
+
+
+def _top_level_word_positions(text: str, start: int, end: int, word: str) -> list[tuple[int, int]]:
+    masked = mask_nl2sql_non_executable(text)
+    depth = 0
+    pattern = re.compile(rf"(?<![\w$]){word}(?![\w$])", re.IGNORECASE)
+    positions: list[tuple[int, int]] = []
+    for index in range(start, end):
+        char = masked[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0:
+            match = pattern.match(masked, index)
+            if match is not None:
+                positions.append((match.start(), match.end()))
+    return positions
+
+
+def _validate_scalar_list(text: str, start: int, end: int) -> None:
+    while start < end and text[start].isspace():
+        start += 1
+    while start < end and text[end - 1].isspace():
+        end -= 1
+    if start >= end or text[start] != "(" or text[end - 1] != ")":
+        raise _fail("IN requires a parenthesized scalar list")
+    inner_start, inner_end = start + 1, end - 1
+    masked = mask_nl2sql_non_executable(text)
+    if re.search(r"\bselect\b", masked[inner_start:inner_end], re.IGNORECASE):
+        raise _fail("IN subqueries are unsupported inside subquery predicates")
+    depth = 0
+    cursor = inner_start
+    parts: list[tuple[int, int]] = []
+    for index in range(inner_start, inner_end):
+        char = masked[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append((cursor, index))
+            cursor = index + 1
+    parts.append((cursor, inner_end))
+    if not parts or any(start_part >= end_part for start_part, end_part in parts):
+        raise _fail("IN scalar list is empty")
+    for start_part, end_part in parts:
+        _validate_scalar(text, start_part, end_part)
+
+
+def _validate_set_predicate(text: str, start: int, end: int) -> bool:
+    masked = mask_nl2sql_non_executable(text)
+    for word, kind in (("IN", "IN"), ("BETWEEN", "BETWEEN"), ("LIKE", "LIKE")):
+        positions = _top_level_word_positions(text, start, end, word)
+        if not positions:
+            continue
+        operator_start, operator_end = positions[0]
+        prefix = masked[start:operator_start]
+        negated = bool(re.search(r"\bNOT\s*$", prefix, re.IGNORECASE))
+        if negated:
+            not_match = re.search(r"\bNOT\s*$", prefix, re.IGNORECASE)
+            if not_match is None:
+                raise _fail("invalid negated predicate")
+            lhs_end = start + not_match.start()
+        else:
+            lhs_end = operator_start
+        _validate_scalar(text, start, lhs_end)
+        if kind == "IN":
+            _validate_scalar_list(text, operator_end, end)
+            return True
+        if kind == "LIKE":
+            _validate_scalar(text, operator_end, end)
+            return True
+        # BETWEEN's internal AND remains inside this leaf.
+        and_positions = _top_level_word_positions(text, operator_end, end, "AND")
+        if len(and_positions) != 1:
+            raise _fail("BETWEEN requires two scalar bounds")
+        lower_start, lower_end = operator_end, and_positions[0][0]
+        _validate_scalar(text, lower_start, lower_end)
+        _validate_scalar(text, and_positions[0][1], end)
+        return True
+    return False
 
 
 def _split_boolean(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
@@ -182,7 +269,20 @@ def _validate_condition(text: str, start: int, end: int) -> None:
     if _FORBIDDEN.search(masked[start:end]):
         raise _fail("unsupported subquery WHERE syntax")
     connectors = _split_boolean(text, start, end)
+    set_operator: tuple[str, int] | None = None
+    for word in ("IN", "BETWEEN", "LIKE"):
+        positions = _top_level_word_positions(text, start, end, word)
+        if positions:
+            set_operator = (word, positions[0][0])
+            break
     top_connectors = [item for item in connectors if item[2] in {"AND", "OR"}]
+    if set_operator is not None and set_operator[0] == "BETWEEN":
+        internal_and = next(
+            (item for item in connectors if item[2] == "AND" and item[0] > set_operator[1]),
+            None,
+        )
+        if internal_and is not None:
+            top_connectors = [item for item in top_connectors if item != internal_and]
     if top_connectors:
         cursor = start
         for connector_start, connector_end, _ in top_connectors:
@@ -193,8 +293,8 @@ def _validate_condition(text: str, start: int, end: int) -> None:
     if connectors and connectors[0][2] == "NOT" and not text[start:connectors[0][0]].strip():
         _validate_condition(text, connectors[0][1], end)
         return
-    if re.search(r"\b(?:in|not\s+in|between|not\s+between|like|not\s+like)\b", masked[start:end], re.IGNORECASE):
-        raise _fail("set and LIKE predicates are unsupported in subquery WHERE")
+    if set_operator is not None and _validate_set_predicate(text, start, end):
+        return
     is_null = re.search(r"\bis\s+(?:not\s+)?null\b", masked[start:end], re.IGNORECASE)
     if is_null is not None:
         left_end = start + is_null.start()
