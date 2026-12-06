@@ -51,7 +51,7 @@ fastapi==0.165.0
     # via
     #   -c constraints.txt
     #   -r requirements.in
-filelock==4.2.4
+filelock==4.3.0
     # via cachecontrol
 h11==0.16.0
     # via
