@@ -261,7 +261,13 @@ def extract_conditions(
 
         if values:
             formatted_values = ", ".join(
-                f"'{v}'" if v.startswith(("'", '"')) or not re.match(r"^-?\d+(\.\d+)?$", v) else v
+                v
+                if v.startswith("'") and v.endswith("'")
+                else f"'{v[1:-1]}'"
+                if v.startswith('"') and v.endswith('"')
+                else f"'{v}'"
+                if not re.match(r"^-?\d+(\.\d+)?$", v)
+                else v
                 for v in values
             )
             operator = "NOT IN" if negation else "IN"

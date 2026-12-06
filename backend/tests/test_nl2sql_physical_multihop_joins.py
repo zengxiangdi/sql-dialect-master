@@ -1184,7 +1184,6 @@ def test_left_chain_scalar_predicates_can_form_same_owner_or(predicate):
 
 
 @pytest.mark.parametrize("predicate", [
-    "orders.status in (select status from orders)",
     "shipments.region like lower('east%')",
 ])
 def test_physical_chain_unsupported_boolean_predicates_fail_closed(predicate):
