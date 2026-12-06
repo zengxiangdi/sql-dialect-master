@@ -25,8 +25,6 @@ MAX_SUBQUERY_LENGTH = 8192
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_$]*"
 _TABLE = rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})*"
 _SELECT = re.compile(r"SELECT\b", re.IGNORECASE)
-_FROM = re.compile(r"FROM\b", re.IGNORECASE)
-_WHERE = re.compile(r"WHERE\b", re.IGNORECASE)
 _FORBIDDEN = re.compile(
     r"\b(?:join|union|intersect|except|with|having|order|group|over|case|cast|"
     r"date|interval|coalesce|window|offset|fetch)\b",
@@ -379,13 +377,15 @@ def parse_subquery_span(text: str, start: int, end: int) -> SubqueryPlan:
     if start < 0 or end <= start or end > len(text):
         raise _fail("subquery span is invalid")
     executable = _check_source(text[start:end])
-    local = executable.strip()
     leading = len(executable) - len(executable.lstrip())
     absolute_start = start + leading
     absolute_end = end - (len(executable) - len(executable.rstrip()))
-    if local.startswith("(") and local.endswith(")"):
+    if (
+        absolute_start < absolute_end
+        and text[absolute_start] == "("
+        and text[absolute_end - 1] == ")"
+    ):
         absolute_start, absolute_end = _strip_outer_parentheses(text, absolute_start, absolute_end)
-        local = text[absolute_start:absolute_end]
     masked = mask_nl2sql_non_executable(text)
     exists_match = re.match(r"(?:(NOT)\s+)?EXISTS\b", masked[absolute_start:absolute_end], re.IGNORECASE)
     if exists_match is not None:
