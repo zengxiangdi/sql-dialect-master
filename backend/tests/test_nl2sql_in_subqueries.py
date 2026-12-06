@@ -53,6 +53,48 @@ def test_not_in_subquery_preserves_native_sql(schema: SchemaContext) -> None:
     assert "NOT EXISTS" not in body(result)
 
 
+@pytest.mark.parametrize(
+    "outer_expression, inner_expression",
+    [
+        ("LOWER(orders.status)", "users.status"),
+        ("ABS(orders.amount)", "users.id"),
+    ],
+)
+def test_outer_function_expression_in_subquery(outer_expression: str, inner_expression: str, schema: SchemaContext) -> None:
+    result = generate(
+        f"show orders.id from orders where {outer_expression} IN (SELECT {inner_expression} FROM users)",
+        schema,
+    )
+    assert f"{outer_expression} IN (SELECT {inner_expression} FROM users)" in body(result)
+
+
+def test_outer_function_expression_with_inner_alias(schema: SchemaContext) -> None:
+    result = generate(
+        "show orders.id from orders where LOWER(orders.status) IN (SELECT u.status FROM users AS u)",
+        schema,
+    )
+    assert "LOWER(orders.status) IN (SELECT u.status FROM users AS u)" in body(result)
+
+
+@pytest.mark.parametrize("outer_expression", ["LOWER(orders.status)", "ABS(orders.amount)"])
+def test_outer_function_expression_not_in_preserves_native_semantics(outer_expression: str, schema: SchemaContext) -> None:
+    result = generate(
+        f"show orders.id from orders where {outer_expression} NOT IN (SELECT users.status FROM users)",
+        schema,
+    )
+    assert f"{outer_expression} NOT IN (SELECT users.status FROM users)" in body(result)
+    assert "NOT EXISTS" not in body(result)
+
+
+def test_one_edge_physical_in_subquery_is_explicitly_fail_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where orders.user_id IN (SELECT users.id FROM users)",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
 def test_in_subquery_inner_alias_and_expression(schema: SchemaContext) -> None:
     result = generate(
         "show orders.id from orders where orders.user_id + 1 IN "

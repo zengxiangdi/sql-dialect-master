@@ -2017,7 +2017,7 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("IN subquery parentheses are unbalanced")
             expression_start = match.start()
             boundary_matches = list(re.finditer(
-                r"(?<![\w$])(?:where|and|or)\b|\(",
+                r"(?<![\w$])(?:where|and|or)\b",
                 executable[:expression_start],
                 re.IGNORECASE,
             ))
