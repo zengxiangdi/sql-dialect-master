@@ -1,0 +1,197 @@
+"""Schema-aware integration tests for raw EXISTS subqueries."""
+
+import sqlite3
+from contextlib import closing
+
+import pytest
+import sqlglot
+
+from backend.core.nl2sql import NL2SQLGenerator, NL2SQLResult
+from backend.core.nl2sql_schema import SchemaContext
+from backend.tests.test_nl2sql_physical_multihop_joins import DIALECTS
+
+
+@pytest.fixture
+def schema() -> SchemaContext:
+    return SchemaContext.from_mapping({
+        "tables": [
+            {"name": "users", "columns": [{"name": value} for value in ("id", "status")]},
+            {"name": "orders", "columns": [{"name": value} for value in ("id", "user_id", "status", "amount")]},
+            {"name": "shipments", "columns": [{"name": value} for value in ("id", "order_id", "region")]},
+        ],
+        "relationships": [
+            {"from_table": "orders", "from_column": "user_id", "to_table": "users", "to_column": "id"},
+            {"from_table": "shipments", "from_column": "order_id", "to_table": "orders", "to_column": "id"},
+        ],
+    })
+
+
+def generate(text: str, schema: SchemaContext | None, dialect: str = "postgres") -> NL2SQLResult:
+    return NL2SQLGenerator().generate(text, dialect, schema=schema)
+
+
+def body(result: NL2SQLResult) -> str:
+    assert result.success, result.explanation
+    assert result.sql is not None
+    return result.sql.split("\n", 1)[1]
+
+
+def test_exists_in_schema_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        schema,
+    )
+    assert "WHERE EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')" in body(result)
+
+
+def test_not_exists_in_schema_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where NOT EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        schema,
+    )
+    assert "WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')" in body(result)
+
+
+def test_exists_in_physical_inner_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id and users.status joined with orders joined with shipments "
+        "where EXISTS (SELECT 1 FROM shipments WHERE shipments.region = 'east')",
+        schema,
+    )
+    assert "WHERE EXISTS (SELECT 1 FROM shipments WHERE shipments.region = 'east')" in body(result)
+
+
+@pytest.mark.parametrize("prefix", ["", "NOT ", "(NOT "])
+def test_exists_combines_with_outer_boolean_predicates(prefix: str, schema: SchemaContext) -> None:
+    suffix = ")" if prefix == "(NOT " else ""
+    result = generate(
+        "show users.id from users where users.status = 'active' AND "
+        f"{prefix}EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid'){suffix}",
+        schema,
+    )
+    assert result.success
+    assert "EXISTS (SELECT 1 FROM orders" in body(result)
+
+
+def test_exists_inner_boolean_and_expression(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders AS o WHERE "
+        "(o.status = 'paid' OR NOT o.amount IS NULL) AND o.amount + 1 > 2)",
+        schema,
+    )
+    assert "EXISTS (SELECT 1 FROM orders AS o WHERE" in body(result)
+    assert "o.amount + 1 > 2" in body(result)
+
+
+def test_exists_inner_alias_and_canonical_table_are_preserved(schema: SchemaContext) -> None:
+    aliased = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders AS o WHERE o.status = 'paid')",
+        schema,
+    )
+    canonical = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        schema,
+    )
+    assert "FROM orders AS o" in body(aliased)
+    assert "FROM orders WHERE" in body(canonical)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        "show users.id from users where NOT EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+    ],
+)
+def test_exists_sql_is_parseable_in_every_dialect(text: str, schema: SchemaContext) -> None:
+    result = generate(text, schema)
+    sql = body(result)
+    for dialect in DIALECTS:
+        assert sqlglot.parse_one(sql, read=dialect) is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = other.id)",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders AS users WHERE users.user_id = users.id)",
+        "show users.id from users where EXISTS (SELECT 1 FROM missing WHERE missing.id = users.id)",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE missing.id = orders.id)",
+        "show users.id from users where EXISTS (SELECT * FROM orders)",
+        "show users.id from users where EXISTS (SELECT orders.id, orders.status FROM orders)",
+        "show users.id from users where orders.id IN (SELECT users.id FROM users)",
+        "show users.id from users where (SELECT users.id FROM users) = users.id",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE EXISTS (SELECT 1 FROM users))",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders JOIN users ON orders.status = 'paid')",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders UNION SELECT 1 FROM users)",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders GROUP BY orders.status)",
+        "show users.id from users where EXISTS (SELECT 1 FROM orders ORDER BY orders.id)",
+        "show users.id from users where EXISTS (SELECT COUNT(*) FROM orders)",
+    ],
+)
+def test_exists_unsupported_scope_and_shape_fails_closed(text: str, schema: SchemaContext) -> None:
+    result = generate(text, schema)
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_exists_requires_schema(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        None,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_left_unowned_exists_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders left joined with shipments "
+        "where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_right_exists_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id right joined with orders where EXISTS (SELECT 1 FROM orders)",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_natural_language_exists_path_is_unchanged(schema: SchemaContext) -> None:
+    result = generate("users who have orders", schema)
+    assert result.success
+    assert result.sql is not None
+    assert "EXISTS" in result.sql
+    assert "SELECT 1" in result.sql and "FROM orders" in result.sql
+
+
+def test_exists_runtime_sqlite(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')",
+        schema,
+    )
+    sql = body(result)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(
+            "CREATE TABLE users(id INTEGER, status TEXT);"
+            "CREATE TABLE orders(id INTEGER, user_id INTEGER, status TEXT);"
+            "INSERT INTO users VALUES (1, 'active'), (2, 'inactive'), (3, 'active');"
+            "INSERT INTO orders VALUES (10, 1, 'paid'), (20, 1, 'pending');"
+        )
+        assert connection.execute(sql).fetchall() == [(1,), (2,), (3,)]
+
+
+def test_exists_sql_is_deterministic(schema: SchemaContext) -> None:
+    text = "show users.id from users where NOT EXISTS (SELECT 1 FROM orders WHERE orders.status = 'paid')"
+    first = generate(text, schema)
+    second = generate(text, schema)
+    assert first.sql == second.sql
+    assert first.explanation == second.explanation
+    assert first.evidence == second.evidence
+
