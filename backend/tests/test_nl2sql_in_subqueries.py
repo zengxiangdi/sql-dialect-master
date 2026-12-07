@@ -260,3 +260,25 @@ def test_one_edge_left_joined_in_subquery_goes_to_on(schema: SchemaContext) -> N
     )
     assert "LEFT JOIN orders ON users.id = orders.user_id AND orders.user_id IN" in body(result)
 
+
+@pytest.mark.parametrize("suffix", [
+    "SELECT users.id FROM users AS u WHERE u.status = 'active'",
+    "SELECT u.id FROM users AS u WHERE users.status = 'active'",
+    "SELECT u.id FROM users AS users WHERE users.status = 'active'",
+])
+def test_inner_alias_scope_is_enforced_on_one_edge(suffix: str, schema: SchemaContext) -> None:
+    result = generate(
+        f"show users.id joined with orders where orders.user_id IN ({suffix})", schema,
+    )
+    assert result.success is (suffix.startswith("SELECT u.id FROM users AS u WHERE u.status"))
+
+
+def test_inner_alias_scope_is_enforced_on_multi_hop(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders joined with shipments where "
+        "orders.user_id IN (SELECT u.id FROM users AS u WHERE users.status = 'active')",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+

@@ -2133,11 +2133,16 @@ class PipelineNL2SQLGenerator:
         inner_qualifiers = {inner_table.name.casefold()}
         if plan.inner_alias is not None:
             inner_qualifiers.add(plan.inner_alias.casefold())
+            canonical_qualifier = inner_table.name.casefold()
+        else:
+            canonical_qualifier = inner_table.name.casefold()
         if plan.inner_projection is not None:
             for column_ref in collect_columns(plan.inner_projection):
                 parts = column_ref.name.split(".")
                 if len(parts) > 1 and parts[-2].casefold() not in inner_qualifiers:
                     raise SchemaValidationError("correlated IN projection is unsupported")
+                if plan.inner_alias is not None and parts[-2].casefold() == canonical_qualifier:
+                    raise SchemaValidationError("canonical inner qualifier is invalid when alias is declared")
                 column_name = parts[-1]
                 if schema.canonical_column(inner_table, column_name) is None:
                     raise SchemaValidationError("IN inner projection column is unknown")
@@ -2159,6 +2164,8 @@ class PipelineNL2SQLGenerator:
                         inner_qualifiers.add(plan.inner_alias.casefold())
                     if qualifier.casefold() not in inner_qualifiers:
                         raise SchemaValidationError("correlated IN qualifier is unsupported")
+                    if plan.inner_alias is not None and qualifier.casefold() == inner_table.name.casefold():
+                        raise SchemaValidationError("canonical inner qualifier is invalid when alias is declared")
                     if schema.canonical_column(inner_table, column) is None:
                         raise SchemaValidationError("IN inner column is outside schema")
                 elif schema.canonical_column(inner_table, qualifier) is None and qualifier.casefold() not in allowed_words:
