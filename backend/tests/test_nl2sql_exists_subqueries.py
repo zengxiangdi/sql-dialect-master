@@ -195,3 +195,31 @@ def test_exists_sql_is_deterministic(schema: SchemaContext) -> None:
     assert first.explanation == second.explanation
     assert first.evidence == second.evidence
 
+
+def test_one_edge_inner_exists_subquery(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where EXISTS "
+        "(SELECT 1 FROM shipments WHERE shipments.region = 'east')",
+        schema,
+    )
+    assert "WHERE EXISTS (SELECT 1 FROM shipments WHERE shipments.region = 'east')" in body(result)
+
+
+def test_one_edge_inner_not_exists_subquery(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where NOT EXISTS "
+        "(SELECT 1 FROM shipments WHERE shipments.region = 'east')",
+        schema,
+    )
+    assert "WHERE NOT EXISTS (SELECT 1 FROM shipments WHERE shipments.region = 'east')" in body(result)
+
+
+def test_one_edge_left_exists_unowned_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM shipments WHERE shipments.region = 'east')",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
