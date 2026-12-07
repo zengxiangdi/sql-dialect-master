@@ -867,9 +867,17 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
                 chain_tables.add(str(alias).casefold())
             for condition in on_conditions:
                 executable_condition = mask_non_executable(condition)
+                subquery_match = re.search(
+                    r"\b(?:NOT\s+)?IN\s*\(\s*SELECT\b", executable_condition, re.IGNORECASE,
+                )
+                owner_text = (
+                    executable_condition[:subquery_match.start()]
+                    if subquery_match is not None
+                    else executable_condition
+                )
                 owners = re.findall(
                     r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b",
-                    executable_condition,
+                    owner_text,
                 )
                 if not owners or any(
                     owner.casefold() != expected_owner.casefold() for owner in owners
