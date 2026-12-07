@@ -2,6 +2,46 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.21.0] - 2026-12-07
+
+### New
+
+- Added a bounded scalar-expression parser module with source spans, owner
+  sets, precedence-aware AST, function allowlist/arity, and deterministic
+  serialization.
+- Added projection expressions, predicate expressions in WHERE/LEFT ON, and
+  aggregate/GROUP BY/ORDER BY expressions for physical chains.
+- Added GROUP/projection consistency using canonical AST identity.
+- Added a bounded subquery parser and integrated EXISTS/NOT EXISTS.
+- Added IN/NOT IN subquery integration with outer expression ownership,
+  inner aliases, inner WHERE predicates, and native NOT IN semantics.
+- Added LEFT expression placement with canonical and aliased qualifiers.
+- Added scope isolation and correlation/alias-shadow fail-closed checks.
+
+### Fixed
+
+- Preserved existing scalar predicates, natural-language EXISTS/path/unique,
+  projection isolation, count ordering, and aggregate aliases.
+- Kept one-edge physical joins with subqueries explicitly fail closed.
+- Upgraded filelock to 4.3.0 for dependency-audit remediation.
+- Upgraded sqlglot 30.35.0, uvicorn 0.55.0, httpx 0.29.0, and CodeQL actions
+  4.39.5 with synchronized lockfile/action pins.
+
+### Quality
+
+- Full suite: 5834 passed, 38 skipped in the local audit environment.
+- Coverage: 92.04%; all 8 guarded modules meet the 90% gate.
+- Ruff, mypy, Bandit, strict deprecation warnings, README and release
+  consistency checks pass.
+- Code scanning: 0 open alerts.
+
+### Notes
+
+- Scalar subqueries, correlated subqueries, nested subqueries, and one-edge
+  physical joins with subqueries remain explicit unsupported boundaries.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.20.0] - 2026-11-30
 
 ### New
