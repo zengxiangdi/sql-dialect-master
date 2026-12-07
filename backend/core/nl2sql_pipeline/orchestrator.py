@@ -2133,11 +2133,16 @@ class PipelineNL2SQLGenerator:
         inner_qualifiers = {inner_table.name.casefold()}
         if plan.inner_alias is not None:
             inner_qualifiers.add(plan.inner_alias.casefold())
+            canonical_qualifier = inner_table.name.casefold()
+        else:
+            canonical_qualifier = inner_table.name.casefold()
         if plan.inner_projection is not None:
             for column_ref in collect_columns(plan.inner_projection):
                 parts = column_ref.name.split(".")
                 if len(parts) > 1 and parts[-2].casefold() not in inner_qualifiers:
                     raise SchemaValidationError("correlated IN projection is unsupported")
+                if plan.inner_alias is not None and parts[-2].casefold() == canonical_qualifier:
+                    raise SchemaValidationError("canonical inner qualifier is invalid when alias is declared")
                 column_name = parts[-1]
                 if schema.canonical_column(inner_table, column_name) is None:
                     raise SchemaValidationError("IN inner projection column is unknown")
@@ -2159,6 +2164,8 @@ class PipelineNL2SQLGenerator:
                         inner_qualifiers.add(plan.inner_alias.casefold())
                     if qualifier.casefold() not in inner_qualifiers:
                         raise SchemaValidationError("correlated IN qualifier is unsupported")
+                    if plan.inner_alias is not None and qualifier.casefold() == inner_table.name.casefold():
+                        raise SchemaValidationError("canonical inner qualifier is invalid when alias is declared")
                     if schema.canonical_column(inner_table, column) is None:
                         raise SchemaValidationError("IN inner column is outside schema")
                 elif schema.canonical_column(inner_table, qualifier) is None and qualifier.casefold() not in allowed_words:
@@ -4031,6 +4038,7 @@ class PipelineNL2SQLGenerator:
         *,
         projection_expressions: bool = False,
         aggregate_expressions: bool = False,
+        subquery_expressions: bool = False,
     ) -> tuple[SchemaTableContext, list[dict], tuple[int, int]] | None:
         """Resolve an explicit linear INNER or uniform LEFT join chain."""
         executable = mask_nl2sql_non_executable(text)
@@ -4061,7 +4069,7 @@ class PipelineNL2SQLGenerator:
         edge_matches = list(re.finditer(edge_text, chain_match.group(1), re.IGNORECASE))
         if len(edge_matches) not in {1, 2, 3}:
             raise SchemaValidationError("physical join chain must contain one to three edges")
-        expression_query = projection_expressions or aggregate_expressions
+        expression_query = projection_expressions or aggregate_expressions or subquery_expressions
         if len(edge_matches) == 1 and edge_matches[0].group(3) is None and not expression_query:
             # Preserve the existing direct one-edge path when no alias is used.
             return None
@@ -4620,6 +4628,7 @@ class PipelineNL2SQLGenerator:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     resolution_text, table_hint, schema, projection_expressions=projection_spans is not None,
                     aggregate_expressions=aggregate_clauses is not None,
+                    subquery_expressions=raw_exists_requested or raw_in_requested,
                 )
             if aggregate_clauses is not None and (
                 physical_chain_resolution is None
@@ -4630,6 +4639,7 @@ class PipelineNL2SQLGenerator:
             if predicate_expression_requested and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     resolution_text, table_hint, schema, projection_expressions=True,
+                    subquery_expressions=raw_exists_requested or raw_in_requested,
                 )
             if projection_spans is not None and physical_chain_resolution is None:
                 raise SchemaValidationError("projection expressions require a schema-aware physical join")

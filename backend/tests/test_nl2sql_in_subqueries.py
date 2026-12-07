@@ -86,13 +86,13 @@ def test_outer_function_expression_not_in_preserves_native_semantics(outer_expre
     assert "NOT EXISTS" not in body(result)
 
 
-def test_one_edge_physical_in_subquery_is_explicitly_fail_closed(schema: SchemaContext) -> None:
+def test_one_edge_physical_in_subquery_is_supported(schema: SchemaContext) -> None:
     result = generate(
         "show users.id joined with orders where orders.user_id IN (SELECT users.id FROM users)",
         schema,
     )
-    assert result.success is False
-    assert result.sql is None
+    assert result.success, result.explanation
+    assert "WHERE orders.user_id IN (SELECT users.id FROM users)" in body(result)
 
 
 def test_in_subquery_inner_alias_and_expression(schema: SchemaContext) -> None:
@@ -232,4 +232,53 @@ def test_in_subquery_deterministic(schema: SchemaContext) -> None:
     assert first.sql == second.sql
     assert first.explanation == second.explanation
     assert first.evidence == second.evidence
+
+
+def test_one_edge_inner_in_subquery(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where orders.user_id IN "
+        "(SELECT users.id FROM users WHERE users.status = 'active')",
+        schema,
+    )
+    assert "WHERE orders.user_id IN (SELECT users.id FROM users WHERE users.status = 'active')" in body(result)
+
+
+def test_one_edge_inner_not_in_subquery(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where orders.user_id NOT IN "
+        "(SELECT users.id FROM users WHERE users.status = 'active')",
+        schema,
+    )
+    assert "WHERE orders.user_id NOT IN (SELECT users.id FROM users WHERE users.status = 'active')" in body(result)
+
+
+def test_one_edge_left_joined_in_subquery_goes_to_on(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where orders.user_id IN "
+        "(SELECT users.id FROM users WHERE users.status = 'active')",
+        schema,
+    )
+    assert "LEFT JOIN orders ON users.id = orders.user_id AND orders.user_id IN" in body(result)
+
+
+@pytest.mark.parametrize("suffix", [
+    "SELECT users.id FROM users AS u WHERE u.status = 'active'",
+    "SELECT u.id FROM users AS u WHERE users.status = 'active'",
+    "SELECT u.id FROM users AS users WHERE users.status = 'active'",
+])
+def test_inner_alias_scope_is_enforced_on_one_edge(suffix: str, schema: SchemaContext) -> None:
+    result = generate(
+        f"show users.id joined with orders where orders.user_id IN ({suffix})", schema,
+    )
+    assert result.success is (suffix.startswith("SELECT u.id FROM users AS u WHERE u.status"))
+
+
+def test_inner_alias_scope_is_enforced_on_multi_hop(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders joined with shipments where "
+        "orders.user_id IN (SELECT u.id FROM users AS u WHERE users.status = 'active')",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
 
