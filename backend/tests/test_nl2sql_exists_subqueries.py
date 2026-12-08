@@ -134,6 +134,38 @@ def test_correlated_exists_left_joined_on(schema: SchemaContext) -> None:
     assert "LEFT JOIN orders ON users.id = orders.user_id AND EXISTS" in body(result)
 
 
+@pytest.mark.parametrize("operator", ["IN", "NOT IN"])
+def test_correlated_in_is_deferred_during_c1a(schema: SchemaContext, operator: str) -> None:
+    result = generate(
+        f"show users.id left joined with orders where orders.user_id {operator} "
+        "(SELECT users.id FROM users WHERE users.id = orders.id)", schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_exists_left_cross_owner_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id "
+        "AND o.tenant_id = orders.tenant_id)", schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_exists_inner_cross_owner_stays_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id "
+        "AND o.status = orders.status)", schema,
+    )
+    assert result.success
+    assert "WHERE EXISTS" in body(result)
+    assert "users.id" in body(result)
+    assert "orders.status" in body(result)
+
+
 @pytest.mark.parametrize("text", [
     "show users.id from users where EXISTS (SELECT users.id FROM orders WHERE orders.user_id = users.id)",
     "show users.id from users where EXISTS (SELECT 1 FROM orders AS users WHERE users.user_id = users.id)",
