@@ -96,6 +96,56 @@ def test_exists_inner_alias_and_canonical_table_are_preserved(schema: SchemaCont
     assert "FROM orders WHERE" in body(canonical)
 
 
+@pytest.mark.parametrize("outer_ref", ["users.id", "u.id"])
+def test_correlated_exists_inner_outer_qualifier(outer_ref: str, schema: SchemaContext) -> None:
+    base = "show users.id from users as u" if outer_ref == "u.id" else "show users.id from users"
+    result = generate(
+        f"{base} where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = {outer_ref})",
+        schema,
+    )
+    assert result.success
+    assert "orders.user_id = users.id" in body(result)
+
+
+def test_correlated_not_exists(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where NOT EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id)", schema,
+    )
+    assert result.success
+    assert "NOT EXISTS" in body(result)
+
+
+def test_correlated_exists_left_base_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id)", schema,
+    )
+    assert result.success
+    assert "WHERE EXISTS" in body(result)
+
+
+def test_correlated_exists_left_joined_on(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM users AS u WHERE u.id = orders.user_id)", schema,
+    )
+    assert result.success
+    assert "LEFT JOIN orders ON users.id = orders.user_id AND EXISTS" in body(result)
+
+
+@pytest.mark.parametrize("text", [
+    "show users.id from users where EXISTS (SELECT users.id FROM orders WHERE orders.user_id = users.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders AS users WHERE users.user_id = users.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = unknown.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.missing)",
+])
+def test_correlated_exists_scope_fail_closed(text: str, schema: SchemaContext) -> None:
+    result = generate(text, schema)
+    assert result.success is False
+    assert result.sql is None
+
+
 @pytest.mark.parametrize(
     "text",
     [
