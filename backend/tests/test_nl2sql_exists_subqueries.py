@@ -134,16 +134,6 @@ def test_correlated_exists_left_joined_on(schema: SchemaContext) -> None:
     assert "LEFT JOIN orders ON users.id = orders.user_id AND EXISTS" in body(result)
 
 
-@pytest.mark.parametrize("operator", ["IN", "NOT IN"])
-def test_correlated_in_is_deferred_during_c1a(schema: SchemaContext, operator: str) -> None:
-    result = generate(
-        f"show users.id left joined with orders where orders.user_id {operator} "
-        "(SELECT users.id FROM users WHERE users.id = orders.id)", schema,
-    )
-    assert result.success is False
-    assert result.sql is None
-
-
 def test_correlated_exists_left_cross_owner_fails_closed(schema: SchemaContext) -> None:
     result = generate(
         "show users.id left joined with orders where EXISTS "

@@ -159,7 +159,6 @@ def test_left_cross_owner_in_subquery_fails_closed(schema: SchemaContext) -> Non
     "show orders.id from orders where orders.user_id IN (SELECT users.id FROM users ORDER BY users.id)",
     "show orders.id from orders where orders.user_id IN (SELECT COUNT(*) FROM users)",
     "show orders.id from orders where orders.user_id IN (SELECT users.id FROM users WHERE users.id IN (SELECT orders.id FROM orders))",
-    "show orders.id from orders where orders.user_id IN (SELECT users.id FROM users WHERE orders.id > 0)",
     "show orders.id from orders where orders.user_id IN (SELECT users.id FROM users AS orders)",
     "show orders.id from orders where orders.user_id IN (SELECT missing.id FROM missing)",
     "show orders.id from orders where (SELECT users.id FROM users) = orders.user_id",
@@ -189,7 +188,6 @@ def test_natural_language_path_regression(schema: SchemaContext) -> None:
 
 
 @pytest.mark.parametrize("text", [
-    "show orders.id from orders where orders.user_id IN (SELECT users.id FROM users WHERE users.id = orders.id)",
     "show users.id right joined with orders where users.id IN (SELECT orders.user_id FROM orders)",
     "show users.id from users where orders.id IN (SELECT users.id FROM users)",
 ])
@@ -197,6 +195,57 @@ def test_in_subquery_schema_boundaries_fail_closed(text: str, schema: SchemaCont
     result = generate(text, None if "IN (SELECT" in text and text.startswith("show orders") else schema)
     assert result.success is False
     assert result.sql is None
+
+
+def test_correlated_in_inner_and_not_in(schema: SchemaContext) -> None:
+    for operator in ("IN", "NOT IN"):
+        result = generate(
+            "show orders.id from orders where orders.user_id "
+            f"{operator} (SELECT users.id FROM users WHERE users.id = orders.user_id)",
+            schema,
+        )
+        assert result.success, result.explanation
+        assert f"{operator} (SELECT users.id FROM users WHERE users.id = orders.user_id)" in body(result)
+
+
+def test_correlated_in_left_base_owner_goes_to_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where users.id IN "
+        "(SELECT o.user_id FROM orders AS o WHERE o.status = 'paid' AND o.user_id = users.id)",
+        schema,
+    )
+    assert result.success, result.explanation
+    assert "WHERE users.id IN" in body(result)
+
+
+def test_correlated_in_left_joined_owner_goes_to_on(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where orders.user_id IN "
+        "(SELECT u.id FROM users AS u WHERE u.status = 'active' AND u.id = orders.user_id)",
+        schema,
+    )
+    assert result.success, result.explanation
+    assert "LEFT JOIN orders ON users.id = orders.user_id AND orders.user_id IN" in body(result)
+
+
+def test_correlated_in_left_cross_owner_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where orders.user_id IN "
+        "(SELECT u.id FROM users AS u WHERE u.id = users.id AND u.status = orders.status)",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_in_inner_cross_owner_stays_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where orders.user_id IN "
+        "(SELECT s.id FROM shipments AS s WHERE s.order_id = orders.id AND s.id = users.id)",
+        schema,
+    )
+    assert result.success, result.explanation
+    assert "WHERE orders.user_id IN" in body(result)
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
