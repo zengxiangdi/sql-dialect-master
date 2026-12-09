@@ -60,7 +60,7 @@ h11==0.16.0
     #   uvicorn
 httpcore==1.0.9
     # via httpx
-httpcore2==2.16.2 ; sys_platform != 'emscripten'
+httpcore2==2.18.0 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.29.0
     # via
