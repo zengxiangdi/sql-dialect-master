@@ -2069,9 +2069,10 @@ class PipelineNL2SQLGenerator:
             "asc", "desc", "lower", "upper", "abs", "round",
         }
         if plan.inner_projection is not None:
-            inner_qualifiers = {inner_table.name.casefold()}
-            if plan.inner_alias is not None:
-                inner_qualifiers.add(plan.inner_alias.casefold())
+            inner_qualifiers = {
+                plan.inner_alias.casefold()
+                if plan.inner_alias is not None else inner_table.name.casefold()
+            }
             for column_ref in collect_columns(plan.inner_projection):
                 parts = column_ref.name.split(".")
                 if len(parts) > 1:
@@ -2093,9 +2094,10 @@ class PipelineNL2SQLGenerator:
                     continue
                 if column is not None:
                     qualifier_key = qualifier.casefold()
-                    inner_qualifiers = {inner_table.name.casefold()}
-                    if plan.inner_alias is not None:
-                        inner_qualifiers.add(plan.inner_alias.casefold())
+                    inner_qualifiers = {
+                        plan.inner_alias.casefold()
+                        if plan.inner_alias is not None else inner_table.name.casefold()
+                    }
                     if qualifier_key not in inner_qualifiers:
                         if qualifier_key not in outer_aliases and qualifier_key not in rendered_outer_aliases:
                             raise SchemaValidationError("correlated EXISTS qualifier is unknown")
@@ -2273,9 +2275,10 @@ class PipelineNL2SQLGenerator:
             if plan.inner_condition_text is None:
                 continue
             inner = schema.table_candidates(plan.inner_table)[0]
-            qualifiers = {inner.name.casefold()}
-            if plan.inner_alias:
-                qualifiers.add(plan.inner_alias.casefold())
+            qualifiers = {
+                plan.inner_alias.casefold()
+                if plan.inner_alias else inner.name.casefold()
+            }
             for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b", plan.inner_condition_text):
                 qualifier = match.group(1).casefold()
                 if qualifier in qualifiers:
