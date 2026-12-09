@@ -879,6 +879,8 @@ def render_sql(ir: QueryIR) -> tuple[str | None, str, float, GenerationEvidence]
                     r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b",
                     owner_text,
                 )
+                if "EXISTS" in executable_condition.upper():
+                    continue
                 if not owners or any(
                     owner.casefold() != expected_owner.casefold() for owner in owners
                 ):

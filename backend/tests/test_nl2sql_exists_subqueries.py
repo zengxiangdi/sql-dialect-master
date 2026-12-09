@@ -15,8 +15,8 @@ from backend.tests.test_nl2sql_physical_multihop_joins import DIALECTS
 def schema() -> SchemaContext:
     return SchemaContext.from_mapping({
         "tables": [
-            {"name": "users", "columns": [{"name": value} for value in ("id", "status")]},
-            {"name": "orders", "columns": [{"name": value} for value in ("id", "user_id", "status", "amount")]},
+            {"name": "users", "columns": [{"name": value} for value in ("id", "tenant_id", "status")]},
+            {"name": "orders", "columns": [{"name": value} for value in ("id", "tenant_id", "user_id", "status", "amount")]},
             {"name": "shipments", "columns": [{"name": value} for value in ("id", "order_id", "region")]},
         ],
         "relationships": [
@@ -94,6 +94,120 @@ def test_exists_inner_alias_and_canonical_table_are_preserved(schema: SchemaCont
     )
     assert "FROM orders AS o" in body(aliased)
     assert "FROM orders WHERE" in body(canonical)
+
+
+@pytest.mark.parametrize("outer_ref", ["users.id", "u.id"])
+def test_correlated_exists_inner_outer_qualifier(outer_ref: str, schema: SchemaContext) -> None:
+    base = "show users.id from users as u" if outer_ref == "u.id" else "show users.id from users"
+    result = generate(
+        f"{base} where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = {outer_ref})",
+        schema,
+    )
+    assert result.success
+    assert "orders.user_id = users.id" in body(result)
+
+
+def test_correlated_not_exists(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id from users where NOT EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id)", schema,
+    )
+    assert result.success
+    assert "NOT EXISTS" in body(result)
+
+
+def test_correlated_exists_left_base_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id)", schema,
+    )
+    assert result.success
+    assert "WHERE EXISTS" in body(result)
+
+
+def test_correlated_exists_left_joined_on(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM users AS u WHERE u.id = orders.user_id)", schema,
+    )
+    assert result.success
+    assert "LEFT JOIN orders ON users.id = orders.user_id AND EXISTS" in body(result)
+
+
+@pytest.mark.parametrize("operator", ["IN", "NOT IN"])
+def test_correlated_in_is_deferred_during_c1a(schema: SchemaContext, operator: str) -> None:
+    result = generate(
+        f"show users.id left joined with orders where orders.user_id {operator} "
+        "(SELECT users.id FROM users WHERE users.id = orders.id)", schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_exists_left_cross_owner_fails_closed(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id "
+        "AND o.tenant_id = orders.tenant_id)", schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_exists_inner_cross_owner_stays_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id joined with orders where EXISTS "
+        "(SELECT 1 FROM orders AS o WHERE o.user_id = users.id "
+        "AND o.status = orders.status)", schema,
+    )
+    assert result.success
+    assert "WHERE EXISTS" in body(result)
+    assert "users.id" in body(result)
+    assert "orders.status" in body(result)
+
+
+@pytest.mark.parametrize("join_text", [
+    "left joined with orders",
+    "left joined with orders left joined with shipments",
+])
+def test_correlated_exists_left_cross_owner_is_rejected(join_text: str, schema: SchemaContext) -> None:
+    result = generate(
+        f"show users.id {join_text} where EXISTS (SELECT 1 FROM orders AS o "
+        "WHERE o.user_id = users.id AND o.tenant_id = orders.tenant_id)",
+        schema,
+    )
+    assert result.success is False
+    assert result.sql is None
+
+
+def test_correlated_exists_left_base_owner_exact_where(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders left joined with shipments where "
+        "EXISTS (SELECT 1 FROM users AS u WHERE u.id = users.id)", schema,
+    )
+    assert result.success
+    assert "WHERE EXISTS" in body(result)
+
+
+def test_correlated_exists_left_joined_owner_exact_on(schema: SchemaContext) -> None:
+    result = generate(
+        "show users.id left joined with orders where "
+        "EXISTS (SELECT 1 FROM users AS u WHERE u.id = orders.user_id)", schema,
+    )
+    assert result.success
+    assert "LEFT JOIN orders ON users.id = orders.user_id AND EXISTS" in body(result)
+
+
+@pytest.mark.parametrize("text", [
+    "show users.id from users where EXISTS (SELECT users.id FROM orders WHERE orders.user_id = users.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders AS users WHERE users.user_id = users.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = unknown.id)",
+    "show users.id from users where EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.missing)",
+])
+def test_correlated_exists_scope_fail_closed(text: str, schema: SchemaContext) -> None:
+    result = generate(text, schema)
+    assert result.success is False
+    assert result.sql is None
 
 
 @pytest.mark.parametrize(

@@ -2047,6 +2047,19 @@ class PipelineNL2SQLGenerator:
             raise SchemaValidationError("EXISTS inner table is unknown or ambiguous")
         inner_table = candidates[0]
         outer_names = {table.name.casefold() for table in outer_tables}
+        outer_aliases = {table.name.casefold() for table in outer_tables}
+        if outer_tables:
+            alias_pattern = re.search(r"\bfrom\s+[^\s]+\s+as\s+([A-Za-z_][A-Za-z0-9_$]*)", text[:span[0]], re.IGNORECASE)
+            if alias_pattern is not None:
+                outer_aliases.add(alias_pattern.group(1).casefold())
+                outer_alias_by_key = {outer_tables[0].key: alias_pattern.group(1).casefold()}
+            else:
+                outer_alias_by_key = {}
+        outer_qualifier_alias = next(iter(outer_aliases - outer_names), None)
+        rendered_outer_aliases = {
+            alias.casefold()
+            for alias in re.findall(r"\bfrom\s+[^\s]+\s+as\s+([A-Za-z_][A-Za-z0-9_$]*)", text[:span[0]], re.IGNORECASE)
+        }
         if plan.inner_alias is not None:
             alias_key = plan.inner_alias.casefold()
             if alias_key in outer_names or alias_key == inner_table.name.casefold():
@@ -2056,9 +2069,10 @@ class PipelineNL2SQLGenerator:
             "asc", "desc", "lower", "upper", "abs", "round",
         }
         if plan.inner_projection is not None:
-            inner_qualifiers = {inner_table.name.casefold()}
-            if plan.inner_alias is not None:
-                inner_qualifiers.add(plan.inner_alias.casefold())
+            inner_qualifiers = {
+                plan.inner_alias.casefold()
+                if plan.inner_alias is not None else inner_table.name.casefold()
+            }
             for column_ref in collect_columns(plan.inner_projection):
                 parts = column_ref.name.split(".")
                 if len(parts) > 1:
@@ -2080,13 +2094,33 @@ class PipelineNL2SQLGenerator:
                     continue
                 if column is not None:
                     qualifier_key = qualifier.casefold()
-                    inner_qualifiers = {inner_table.name.casefold()}
-                    if plan.inner_alias is not None:
-                        inner_qualifiers.add(plan.inner_alias.casefold())
+                    inner_qualifiers = {
+                        plan.inner_alias.casefold()
+                        if plan.inner_alias is not None else inner_table.name.casefold()
+                    }
                     if qualifier_key not in inner_qualifiers:
-                        raise SchemaValidationError("correlated EXISTS qualifier is unsupported")
-                    if schema.canonical_column(inner_table, column) is None:
-                        raise SchemaValidationError("EXISTS inner column is outside schema")
+                        if qualifier_key not in outer_aliases and qualifier_key not in rendered_outer_aliases:
+                            raise SchemaValidationError("correlated EXISTS qualifier is unknown")
+                        outer_table = next(
+                            (table for table in outer_tables if table.name.casefold() == qualifier_key),
+                            outer_tables[0],
+                        )
+                        if qualifier_key in outer_aliases and qualifier_key not in outer_names:
+                            outer_table = next(
+                                (item for item in outer_tables if outer_alias_by_key.get(item.key) == qualifier_key),
+                                outer_tables[0],
+                            )
+                        if qualifier_key in rendered_outer_aliases and outer_tables:
+                            outer_table = outer_tables[0]
+                        outer_column = schema.canonical_column(outer_table, column)
+                        if outer_column is None:
+                            raise SchemaValidationError("correlated EXISTS outer column is unknown")
+                        continue
+                    if qualifier_key in inner_qualifiers:
+                        if schema.canonical_column(inner_table, column) is None:
+                            raise SchemaValidationError("EXISTS inner column is outside schema")
+                        continue
+                    raise SchemaValidationError("EXISTS inner qualifier is invalid")
                 elif schema.canonical_column(inner_table, qualifier) is None and qualifier.casefold() not in allowed_words:
                     raise SchemaValidationError("EXISTS inner column is unknown")
         if plan.kind in {"IN", "NOT_IN"}:
@@ -2103,7 +2137,20 @@ class PipelineNL2SQLGenerator:
                 raise SchemaValidationError("IN subquery outer expression has no owner")
             plan = replace(plan, outer_expression=bound_outer)
         try:
-            return serialize_subquery(plan)
+            serialized = serialize_subquery(plan)
+            if plan.inner_alias is not None and outer_tables:
+                serialized = re.sub(
+                    rf"\b{re.escape(plan.inner_alias)}\.",
+                    f"{plan.inner_alias}.",
+                    serialized,
+                )
+            if outer_qualifier_alias is not None and outer_tables:
+                serialized = re.sub(
+                    rf"\b{re.escape(outer_qualifier_alias)}\.",
+                    f"{outer_tables[0].name}.",
+                    serialized,
+                )
+            return serialized
         except (SubquerySyntaxError, ExpressionSyntaxError) as exc:
             raise SchemaValidationError("EXISTS subquery serialization failed") from exc
 
@@ -2217,6 +2264,32 @@ class PipelineNL2SQLGenerator:
             serialized, _ = self._schema_validate_raw_in(text, span, tables, schema)
             result[span] = serialized
         return result
+
+    def _schema_raw_exists_outer_owners(
+        self, text: str, table: SchemaTableContext, schema: SchemaContext, joins: list[dict],
+    ) -> frozenset[str]:
+        outer_tables = self._schema_chain_tables(table, joins, schema)
+        owners: set[str] = set()
+        for span in self._schema_raw_exists_spans(text):
+            plan = parse_subquery_span(text, span[0], span[1])
+            if plan.inner_condition_text is None:
+                continue
+            inner = schema.table_candidates(plan.inner_table)[0]
+            qualifiers = {
+                plan.inner_alias.casefold()
+                if plan.inner_alias else inner.name.casefold()
+            }
+            for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_$]*)\.[A-Za-z_][A-Za-z0-9_$]*\b", plan.inner_condition_text):
+                qualifier = match.group(1).casefold()
+                if qualifier in qualifiers:
+                    continue
+                if any(item.name.casefold() == qualifier for item in outer_tables) or any(
+                    isinstance(join.get("alias"), str)
+                    and join["alias"].casefold() == qualifier
+                    for join in joins
+                ):
+                    owners.add(qualifier)
+        return frozenset(owners)
 
     @staticmethod
     def _schema_qualify_base_condition(condition: str, table: SchemaTableContext) -> str:
@@ -2498,7 +2571,11 @@ class PipelineNL2SQLGenerator:
                 serialized_exists = self._schema_validate_raw_exists(
                     original, absolute_span, chain_tables, schema,
                 )
-                leaves.append((leaf_start, effective_leaf_end, serialized_exists, None))
+                correlated_owners = self._schema_raw_exists_outer_owners(
+                    original[absolute_span[0]:absolute_span[1]], table, schema, joins,
+                )
+                exists_owner = next(iter(correlated_owners)) if len(correlated_owners) == 1 else None
+                leaves.append((leaf_start, effective_leaf_end, serialized_exists, exists_owner))
                 continue
             if re.search(r"\b(?:NOT\s+)?IN\s*\(\s*SELECT\b", normalized, re.IGNORECASE):
                 local_in_spans = self._schema_raw_in_spans(leaf_text)
@@ -4779,6 +4856,13 @@ class PipelineNL2SQLGenerator:
                 metric_text = text_lower
             if raw_exists_requested or raw_in_requested:
                 self._schema_resolve_raw_exists_conditions(text, table_context, schema, joins)
+                if raw_exists_requested and joins and "on_conditions" in joins[0]:
+                    chain_tables = self._schema_chain_tables(table_context, joins, schema)
+                    correlated = self._schema_raw_exists_outer_owners(text, table_context, schema, joins)
+                    if len(correlated) == 0:
+                        raise SchemaValidationError("unowned EXISTS is unsupported in LEFT physical chains")
+                    if len(correlated) > 1:
+                        raise SchemaValidationError("correlated EXISTS crosses LEFT owners")
             if raw_exists_spans or raw_in_spans:
                 metric_text = self._schema_mask_spans(metric_text, (*raw_exists_spans, *raw_in_spans))
             whose_conditions: list[str] = []
@@ -4998,7 +5082,30 @@ class PipelineNL2SQLGenerator:
                 ]
                 if joins and "on_conditions" in joins[0]:
                     if raw_exists_requested:
-                        raise SchemaValidationError("unowned EXISTS is unsupported in LEFT physical chains")
+                        owner_set = self._schema_raw_exists_outer_owners(
+                            text, table_context, schema, joins,
+                        )
+                        if not owner_set or len(owner_set) > 1:
+                            raise SchemaValidationError("correlated EXISTS owner is unresolved or crosses LEFT owners")
+                        owner_name = next(iter(owner_set))
+                        owner_join = next(
+                            (
+                                join for join in joins
+                                if (
+                                    isinstance(join.get("alias"), str)
+                                    and join["alias"].casefold() == owner_name.casefold()
+                                ) or join.get("table", "").casefold() == owner_name.casefold()
+                            ),
+                            None,
+                        )
+                        if owner_join is not None:
+                            owner_join.setdefault("on_conditions", []).extend(
+                                condition for condition in conditions if "EXISTS" in condition.upper()
+                            )
+                            conditions = [
+                                condition for condition in conditions
+                                if "EXISTS" not in condition.upper()
+                            ]
                     chain_tables = self._schema_chain_tables(table_context, joins, schema)
                     table_by_key = {item.key: item for item in chain_tables}
                     joins_by_key = {}
