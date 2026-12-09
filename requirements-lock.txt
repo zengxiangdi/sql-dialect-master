@@ -47,7 +47,7 @@ defusedxml==0.7.1
     # via py-serializable
 docutils==0.23
     # via readme-renderer
-fastapi==0.165.0
+fastapi==0.165.2
     # via
     #   -c constraints.txt
     #   -r requirements.in
@@ -66,7 +66,7 @@ httpx==0.29.0
     # via
     #   -c constraints.txt
     #   -r requirements.in
-httpx2==2.16.2
+httpx2==2.18.0
     # via
     #   -c constraints.txt
     #   -r requirements.in
@@ -162,7 +162,7 @@ pydantic==2.14.4
     #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via
     #   -c constraints.txt
     #   -r requirements.in
@@ -215,7 +215,7 @@ sortedcontainers==2.4.0
     # via
     #   cyclonedx-python-lib
     #   hypothesis
-sqlglot==30.35.0
+sqlglot==30.38.0
     # via
     #   -c constraints.txt
     #   -r requirements.in
