@@ -2177,12 +2177,11 @@ class PipelineNL2SQLGenerator:
             or plan.inner_alias.casefold() == inner_table.name.casefold()
         ):
             raise SchemaValidationError("IN inner alias shadows outer scope")
-        inner_qualifiers = {inner_table.name.casefold()}
-        if plan.inner_alias is not None:
-            inner_qualifiers.add(plan.inner_alias.casefold())
-            canonical_qualifier = inner_table.name.casefold()
-        else:
-            canonical_qualifier = inner_table.name.casefold()
+        inner_qualifiers = {
+            plan.inner_alias.casefold()
+            if plan.inner_alias is not None else inner_table.name.casefold()
+        }
+        canonical_qualifier = inner_table.name.casefold()
         if plan.inner_projection is not None:
             for column_ref in collect_columns(plan.inner_projection):
                 parts = column_ref.name.split(".")
@@ -2193,6 +2192,7 @@ class PipelineNL2SQLGenerator:
                 column_name = parts[-1]
                 if schema.canonical_column(inner_table, column_name) is None:
                     raise SchemaValidationError("IN inner projection column is unknown")
+        correlation_owners: set[str] = set()
         if plan.inner_condition_text is not None:
             allowed_words = {
                 "and", "or", "not", "is", "null", "in", "between", "like", "true", "false",
@@ -2206,20 +2206,27 @@ class PipelineNL2SQLGenerator:
                 if qualifier.casefold() in allowed_words:
                     continue
                 if column is not None:
-                    inner_qualifiers = {inner_table.name.casefold()}
-                    if plan.inner_alias is not None:
-                        inner_qualifiers.add(plan.inner_alias.casefold())
                     if qualifier.casefold() not in inner_qualifiers:
-                        raise SchemaValidationError("correlated IN qualifier is unsupported")
-                    if plan.inner_alias is not None and qualifier.casefold() == inner_table.name.casefold():
-                        raise SchemaValidationError("canonical inner qualifier is invalid when alias is declared")
-                    if schema.canonical_column(inner_table, column) is None:
+                        if (
+                            plan.inner_alias is not None
+                            and qualifier.casefold() == inner_table.name.casefold()
+                        ):
+                            raise SchemaValidationError(
+                                "canonical inner qualifier is invalid when alias is declared"
+                            )
+                        outer_candidates = tuple(
+                            item for item in outer_tables
+                            if item.name.casefold() == qualifier.casefold()
+                        )
+                        if len(outer_candidates) != 1:
+                            raise SchemaValidationError("correlated IN qualifier is unknown or ambiguous")
+                        if schema.canonical_column(outer_candidates[0], column) is None:
+                            raise SchemaValidationError("correlated IN outer column is unknown")
+                        correlation_owners.add(outer_candidates[0].name)
+                    elif schema.canonical_column(inner_table, column) is None:
                         raise SchemaValidationError("IN inner column is outside schema")
                 elif schema.canonical_column(inner_table, qualifier) is None and qualifier.casefold() not in allowed_words:
                     raise SchemaValidationError("IN inner column is unknown")
-        inner_qualifiers = {inner_table.name.casefold()}
-        if plan.inner_alias is not None:
-            inner_qualifiers.add(plan.inner_alias.casefold())
         if plan.inner_projection is None:
             raise SchemaValidationError("IN inner projection is missing")
         for column_ref in collect_columns(plan.inner_projection):
@@ -2241,11 +2248,12 @@ class PipelineNL2SQLGenerator:
             bound_outer = bind_projection_expression(plan.outer_expression, resolve_outer)
         except (ExpressionSyntaxError, SchemaValidationError) as exc:
             raise SchemaValidationError("IN outer expression is unknown or ambiguous") from exc
-        if not bound_outer.owner_set:
+        outer_owner_set = bound_outer.owner_set | frozenset(correlation_owners)
+        if not outer_owner_set:
             raise SchemaValidationError("IN outer expression has no owner")
         bound_plan = replace(plan, outer_expression=bound_outer)
         try:
-            return serialize_subquery(bound_plan), bound_outer.owner_set
+            return serialize_subquery(bound_plan), outer_owner_set
         except (SubquerySyntaxError, ExpressionSyntaxError) as exc:
             raise SchemaValidationError("IN subquery serialization failed") from exc
 
