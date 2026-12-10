@@ -47,6 +47,7 @@ class SubqueryPlan:
     inner_condition_text: str | None
     source_span: tuple[int, int]
     inner_condition_span: tuple[int, int] | None
+    inner_aggregate: str | None = None
 
 
 def _fail(message: str) -> SubquerySyntaxError:
@@ -337,7 +338,26 @@ def _parse_inner(text: str, start: int, end: int, kind: str, outer: ExpressionNo
         raise _fail("subquery projection must contain one scalar expression")
     if kind in {"EXISTS", "NOT_EXISTS"} and projection_text != "1":
         raise _fail("EXISTS projection must be SELECT 1")
-    projection = _validate_scalar(text, projection_start, projection_end)
+    aggregate_text: str | None = None
+    if kind == "SCALAR_AGGREGATE":
+        aggregate_match = re.fullmatch(
+            r"\s*(COUNT|SUM|AVG|MIN|MAX)\s*\((.*)\)\s*",
+            text[projection_start:projection_end], re.IGNORECASE | re.DOTALL,
+        )
+        if aggregate_match is None:
+            raise _fail("scalar subquery requires one aggregate projection")
+        function, argument = aggregate_match.groups()
+        if re.search(r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", argument, re.IGNORECASE):
+            raise _fail("nested aggregate is unsupported")
+        if function.casefold() == "count" and argument.strip().casefold().startswith("distinct"):
+            raise _fail("COUNT(DISTINCT) is unsupported")
+        if argument.strip() != "*":
+            argument_start = projection_start + text[projection_start:projection_end].find(argument)
+            _validate_scalar(text, argument_start, argument_start + len(argument))
+        aggregate_text = f"{function.upper()}({argument.strip()})"
+        projection = None
+    else:
+        projection = _validate_scalar(text, projection_start, projection_end)
     from_start = from_match.end()
     while from_start < end and text[from_start].isspace():
         from_start += 1
@@ -358,7 +378,7 @@ def _parse_inner(text: str, start: int, end: int, kind: str, outer: ExpressionNo
         while cursor < end and text[cursor].isspace():
             cursor += 1
     if cursor == end:
-        return SubqueryPlan(kind, outer, projection, inner_table, alias, None, source_span, None)
+        return SubqueryPlan(kind, outer, projection, inner_table, alias, None, source_span, None, aggregate_text)
     where_match = re.match(r"WHERE\b", text[cursor:end], re.IGNORECASE)
     if where_match is None:
         raise _fail("unsupported subquery tail")
@@ -370,7 +390,7 @@ def _parse_inner(text: str, start: int, end: int, kind: str, outer: ExpressionNo
     condition = text[condition_start:condition_end].strip()
     trimmed_start = condition_start + (len(text[condition_start:condition_end]) - len(text[condition_start:condition_end].lstrip()))
     trimmed_end = trimmed_start + len(condition)
-    return SubqueryPlan(kind, outer, projection, inner_table, alias, condition, source_span, (trimmed_start, trimmed_end))
+    return SubqueryPlan(kind, outer, projection, inner_table, alias, condition, source_span, (trimmed_start, trimmed_end), aggregate_text)
 
 
 def parse_subquery_span(text: str, start: int, end: int) -> SubqueryPlan:
@@ -399,6 +419,9 @@ def parse_subquery_span(text: str, start: int, end: int) -> SubqueryPlan:
         if inner_start != cursor + 1 or inner_end != absolute_end - 1:
             raise _fail("EXISTS parentheses are invalid")
         return _parse_inner(text, inner_start, inner_end, kind, None, (start, end))
+    if re.match(r"SELECT\b", masked[absolute_start:absolute_end], re.IGNORECASE):
+        inner_start, inner_end = _strip_outer_parentheses(text, absolute_start, absolute_end)
+        return _parse_inner(text, inner_start, inner_end, "SCALAR_AGGREGATE", None, (start, end))
     in_match = re.search(r"\b(NOT\s+IN|IN)\b", masked[absolute_start:absolute_end], re.IGNORECASE)
     if in_match is None:
         raise _fail("subquery must be EXISTS or IN")
@@ -417,19 +440,24 @@ def parse_subquery_span(text: str, start: int, end: int) -> SubqueryPlan:
 
 
 def serialize_subquery(plan: SubqueryPlan) -> str:
-    if plan.kind not in {"EXISTS", "NOT_EXISTS", "IN", "NOT_IN"}:
+    if plan.kind not in {"EXISTS", "NOT_EXISTS", "IN", "NOT_IN", "SCALAR_AGGREGATE"}:
         raise _fail("subquery kind is invalid")
     if not re.fullmatch(_TABLE, plan.inner_table) or (
         plan.inner_alias is not None and not re.fullmatch(_IDENTIFIER, plan.inner_alias)
     ):
         raise _fail("subquery identifier is invalid")
-    if plan.inner_projection is None:
+    if plan.inner_projection is None and plan.inner_aggregate is None:
         raise _fail("subquery projection is missing")
-    projection = serialize_expression(plan.inner_projection)
+    projection = plan.inner_aggregate or (
+        serialize_expression(plan.inner_projection)
+        if plan.inner_projection is not None else ""
+    )
     if plan.kind in {"EXISTS", "NOT_EXISTS"}:
         if projection != "1":
             raise _fail("EXISTS projection must be SELECT 1")
         prefix = "NOT EXISTS" if plan.kind == "NOT_EXISTS" else "EXISTS"
+    elif plan.kind == "SCALAR_AGGREGATE":
+        prefix = ""
     else:
         if plan.outer_expression is None:
             raise _fail("IN outer expression is missing")
@@ -440,6 +468,8 @@ def serialize_subquery(plan: SubqueryPlan) -> str:
         inner += f" AS {plan.inner_alias}"
     if plan.inner_condition_text is not None:
         inner += f" WHERE {plan.inner_condition_text}"
+    if plan.kind == "SCALAR_AGGREGATE":
+        return f"({inner})"
     if plan.kind in {"EXISTS", "NOT_EXISTS"}:
         return f"{prefix} ({inner})"
     return f"{prefix} ({inner})"

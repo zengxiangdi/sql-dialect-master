@@ -74,6 +74,7 @@ from .expressions import (
     bind_predicate_expression,
     bind_projection_expression,
     collect_columns,
+    parse_expression,
     parse_expression_span,
     projection_expression_identity,
     serialize_expression,
@@ -396,6 +397,10 @@ class PipelineNL2SQLGenerator:
         )
         raw_subquery_requested = bool(re.search(r"\(\s*SELECT\b", executable_intent, re.IGNORECASE))
         raw_in_requested = bool(re.search(r"\b(?:NOT\s+)?IN\s*\(\s*SELECT\b", executable_intent, re.IGNORECASE))
+        raw_scalar_requested = bool(re.search(
+            r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(",
+            executable_intent, re.IGNORECASE,
+        ))
         ddl_match = _UNSUPPORTED_DDL.search(executable_intent)
         cn_ddl_match = _UNSUPPORTED_CN_DDL.search(executable_intent)
         if ddl_match is not None or cn_ddl_match is not None:
@@ -530,6 +535,9 @@ class PipelineNL2SQLGenerator:
             return self._schema_failure(text, dialect, "Invalid aggregate, grouping, or ordering expression.")
         if aggregate_clauses is not None and schema is None:
             return self._schema_failure(text, dialect, "Aggregate and clause expressions require schema-aware joins.")
+        if raw_scalar_requested:
+            projection_spans = None
+            aggregate_clauses = None
         predicate_scan_text = executable_intent
         if raw_exists_requested or raw_in_requested:
             raw_predicate_spans = (*self._schema_raw_exists_spans(text), *self._schema_raw_in_spans(text))
@@ -570,7 +578,11 @@ class PipelineNL2SQLGenerator:
             return self._schema_failure(
                 text, dialect, "IN subqueries require schema-aware resolution."
             )
-        if raw_subquery_requested and not raw_exists_requested and not raw_in_requested and schema is None:
+        if raw_scalar_requested and schema is None:
+            return self._schema_failure(
+                text, dialect, "Scalar subqueries require schema-aware resolution."
+            )
+        if raw_subquery_requested and not raw_exists_requested and not raw_in_requested and not raw_scalar_requested and schema is None:
             return self._schema_failure(
                 text, dialect, "Only EXISTS subqueries are supported in this phase."
             )
@@ -594,6 +606,7 @@ class PipelineNL2SQLGenerator:
                 raw_exists_requested=raw_exists_requested,
                 raw_subquery_requested=raw_subquery_requested,
                 raw_in_requested=raw_in_requested,
+                raw_scalar_requested=raw_scalar_requested,
             )
 
         # The legacy no-schema parser does not retain unary NOT or NOT
@@ -2031,6 +2044,30 @@ class PipelineNL2SQLGenerator:
             spans.append((expression_start, end))
         return tuple(spans)
 
+    @staticmethod
+    def _schema_raw_scalar_spans(text: str) -> tuple[tuple[int, int], ...]:
+        executable = mask_nl2sql_non_executable(text)
+        spans: list[tuple[int, int]] = []
+        pattern = re.compile(
+            r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(",
+            re.IGNORECASE,
+        )
+        for match in pattern.finditer(executable):
+            depth = 0
+            end = None
+            for index in range(match.start(), len(executable)):
+                if executable[index] == "(":
+                    depth += 1
+                elif executable[index] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = index + 1
+                        break
+            if end is None:
+                raise SchemaValidationError("scalar subquery parentheses are unbalanced")
+            spans.append((match.start(), end))
+        return tuple(spans)
+
     def _schema_validate_raw_exists(
         self,
         text: str,
@@ -2257,6 +2294,60 @@ class PipelineNL2SQLGenerator:
         except (SubquerySyntaxError, ExpressionSyntaxError) as exc:
             raise SchemaValidationError("IN subquery serialization failed") from exc
 
+    def _schema_validate_raw_scalar(
+        self,
+        text: str,
+        span: tuple[int, int],
+        schema: SchemaContext,
+    ) -> str:
+        try:
+            plan = parse_subquery_span(text, span[0], span[1])
+        except SubquerySyntaxError as exc:
+            raise SchemaValidationError("scalar subquery is unsupported") from exc
+        if plan.kind != "SCALAR_AGGREGATE" or plan.inner_aggregate is None:
+            raise SchemaValidationError("scalar subquery requires one aggregate")
+        candidates = schema.table_candidates(plan.inner_table)
+        if len(candidates) != 1:
+            raise SchemaValidationError("scalar subquery table is unknown or ambiguous")
+        inner = candidates[0]
+        qualifier = plan.inner_alias.casefold() if plan.inner_alias else inner.name.casefold()
+        argument_match = re.fullmatch(r"(COUNT|SUM|AVG|MIN|MAX)\((.*)\)", plan.inner_aggregate, re.IGNORECASE)
+        if argument_match is None:
+            raise SchemaValidationError("scalar aggregate is invalid")
+        argument = argument_match.group(2).strip()
+        if argument != "*":
+            argument_node = parse_expression(argument)
+            for column in collect_columns(argument_node):
+                parts = column.name.split(".")
+                if len(parts) > 1 and parts[-2].casefold() != qualifier:
+                    raise SchemaValidationError("correlated scalar projection is unsupported")
+                if schema.canonical_column(inner, parts[-1]) is None:
+                    raise SchemaValidationError("scalar subquery column is unknown")
+        if (
+            plan.inner_alias is not None
+            and plan.inner_condition_text is not None
+            and re.search(
+                rf"\b{re.escape(inner.name)}\.[A-Za-z_][A-Za-z0-9_$]*\b",
+                mask_nl2sql_non_executable(plan.inner_condition_text),
+                re.IGNORECASE,
+            )
+        ):
+            raise SchemaValidationError("canonical scalar inner qualifier is invalid with alias")
+        if plan.inner_condition_text is not None:
+            condition = mask_nl2sql_non_executable(plan.inner_condition_text)
+            allowed = {inner.name.casefold()}
+            if plan.inner_alias:
+                allowed = {plan.inner_alias.casefold()}
+            for match in re.finditer(
+                r"(?<![\w$])([A-Za-z_][A-Za-z0-9_$]*)\.([A-Za-z_][A-Za-z0-9_$]*)\b",
+                condition,
+            ):
+                if match.group(1).casefold() not in allowed:
+                    raise SchemaValidationError("correlated scalar subquery is unsupported")
+                if schema.canonical_column(inner, match.group(2)) is None:
+                    raise SchemaValidationError("scalar subquery column is unknown")
+        return serialize_subquery(plan)
+
     def _schema_resolve_raw_exists_conditions(
         self,
         text: str,
@@ -2271,6 +2362,8 @@ class PipelineNL2SQLGenerator:
         for span in self._schema_raw_in_spans(text):
             serialized, _ = self._schema_validate_raw_in(text, span, tables, schema)
             result[span] = serialized
+        for span in self._schema_raw_scalar_spans(text):
+            result[span] = self._schema_validate_raw_scalar(text, span, schema)
         return result
 
     def _schema_raw_exists_outer_owners(
@@ -2358,6 +2451,7 @@ class PipelineNL2SQLGenerator:
         boolean_text = executable[start:end]
         raw_exists_text = bool(re.search(r"(?<![\w$])(?:NOT\s+)?EXISTS\s*\(", boolean_text, re.IGNORECASE))
         raw_in_text = bool(re.search(r"\b(?:NOT\s+)?IN\s*\(\s*SELECT\b", boolean_text, re.IGNORECASE))
+        raw_scalar_text = bool(re.search(r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", boolean_text, re.IGNORECASE))
         predicate_expression_text = bool(
             re.search(
                 r"[+*/%]|\b(?:lower|upper|abs|round)\s*\(",
@@ -2376,6 +2470,7 @@ class PipelineNL2SQLGenerator:
             or predicate_expression_text
             or raw_exists_text
             or raw_in_text
+            or raw_scalar_text
             or (
                 re.search(r"[()]", boolean_text)
                 and re.search(r"\band\b|\bor\b", boolean_text, re.IGNORECASE)
@@ -2486,6 +2581,7 @@ class PipelineNL2SQLGenerator:
         executable = mask_nl2sql_non_executable(original[start:end])
         raw_exists_text = bool(re.search(r"(?<![\w$])(?:NOT\s+)?EXISTS\s*\(", executable, re.IGNORECASE))
         raw_in_text = bool(re.search(r"\b(?:NOT\s+)?IN\s*\(\s*SELECT\b", executable, re.IGNORECASE))
+        raw_scalar_text = bool(re.search(r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", executable, re.IGNORECASE))
         predicate_expression_text = bool(
             re.search(r"[+*/%]|\b(?:lower|upper|abs|round)\s*\(", executable, re.IGNORECASE)
         )
@@ -2493,7 +2589,7 @@ class PipelineNL2SQLGenerator:
         between_pending = False
         for match in re.finditer(r"\bbetween\b|\band\b|\bor\b", executable, re.IGNORECASE):
             value = match.group(0).casefold()
-            if raw_exists_text or raw_in_text:
+            if raw_exists_text or raw_in_text or raw_scalar_text:
                 depth = executable[:match.start()].count("(") - executable[:match.start()].count(")")
                 if depth > 0:
                     continue
@@ -2532,6 +2628,7 @@ class PipelineNL2SQLGenerator:
                 and source_segment[right - 1] == ")"
                 and not re.search(r"\b(?:IN|NOT\s+IN)\b", source_segment[left:right], re.IGNORECASE)
                 and not re.search(r"\b(?:NOT\s+)?EXISTS\b", source_segment[left:right], re.IGNORECASE)
+                and not re.search(r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", source_segment[left:right], re.IGNORECASE)
             ):
                 right -= 1
                 while left < right and source_segment[right - 1].isspace():
@@ -2599,6 +2696,30 @@ class PipelineNL2SQLGenerator:
                 )
                 in_owner_value = next(iter(in_owners)) if len(in_owners) == 1 else None
                 leaves.append((leaf_start, leaf_end, serialized_in, in_owner_value))
+                continue
+            if re.search(r"\(\s*SELECT\s+(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", normalized, re.IGNORECASE):
+                scalar_spans = self._schema_raw_scalar_spans(leaf_text)
+                if len(scalar_spans) != 1:
+                    raise SchemaValidationError("scalar subquery span is invalid")
+                local_start, local_end = scalar_spans[0]
+                serialized_scalar = self._schema_validate_raw_scalar(
+                    original,
+                    (start + leaf_start + local_start, start + leaf_start + local_end),
+                    schema,
+                )
+                condition = leaf_text[:local_start] + serialized_scalar + leaf_text[local_end:]
+                condition_lhs = lhs_pattern.match(mask_nl2sql_non_executable(condition))
+                if condition_lhs is None:
+                    raise SchemaValidationError("scalar subquery comparison is invalid")
+                owner, canonical = self._schema_chain_resolve_column(
+                    condition_lhs.group(1).split("."), chain_tables, schema,
+                )
+                condition = (
+                    condition[:condition_lhs.start(1)]
+                    + f"{owner.name}.{canonical}"
+                    + condition[condition_lhs.end(1):]
+                )
+                leaves.append((leaf_start, leaf_end, condition, owner.name))
                 continue
             expression_intent = bool(
                 re.search(
@@ -4622,6 +4743,7 @@ class PipelineNL2SQLGenerator:
         raw_exists_requested: bool = False,
         raw_subquery_requested: bool = False,
         raw_in_requested: bool = False,
+        raw_scalar_requested: bool = False,
     ) -> NL2SQLResult:
         """Generate through the enhanced path with strict schema resolution."""
         try:
@@ -4636,8 +4758,9 @@ class PipelineNL2SQLGenerator:
             ) is not None
             raw_exists_spans: tuple[tuple[int, int], ...] = ()
             raw_in_spans: tuple[tuple[int, int], ...] = ()
-            if raw_subquery_requested and not raw_exists_requested and not raw_in_requested:
-                raise SchemaValidationError("only EXISTS and IN subqueries are supported in this phase")
+            raw_scalar_spans: tuple[tuple[int, int], ...] = ()
+            if raw_subquery_requested and not raw_exists_requested and not raw_in_requested and not raw_scalar_requested:
+                raise SchemaValidationError("unsupported scalar subquery")
             if raw_exists_requested:
                 if zero_count_intent or unique_whose_scope or (
                     self._has_relational_keyword(executable_text) and not raw_exists_requested
@@ -4646,8 +4769,10 @@ class PipelineNL2SQLGenerator:
                 raw_exists_spans = self._schema_raw_exists_spans(text)
             if raw_in_requested:
                 raw_in_spans = self._schema_raw_in_spans(text)
+            if raw_scalar_requested:
+                raw_scalar_spans = self._schema_raw_scalar_spans(text)
             resolution_text = text
-            for raw_span in reversed((*raw_exists_spans, *raw_in_spans)):
+            for raw_span in reversed((*raw_exists_spans, *raw_in_spans, *raw_scalar_spans)):
                 resolution_text = self._schema_mask_span(resolution_text, raw_span)
             if aggregate_clauses is not None:
                 validate_expression_source(text)
@@ -4663,7 +4788,7 @@ class PipelineNL2SQLGenerator:
                 ):
                     raise SchemaValidationError("aggregate and clause expressions conflict with another query shape")
                 projection_spans = None
-            if (raw_exists_requested or raw_in_requested) and re.search(
+            if (raw_exists_requested or raw_in_requested or raw_scalar_requested) and re.search(
                 r"\b(?:right|full|outer)\s+joined\b|\bjoined\s+on\b", executable_text, re.IGNORECASE,
             ):
                 raise SchemaValidationError("EXISTS subqueries are unsupported for this join shape")
@@ -4713,7 +4838,7 @@ class PipelineNL2SQLGenerator:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     resolution_text, table_hint, schema, projection_expressions=projection_spans is not None,
                     aggregate_expressions=aggregate_clauses is not None,
-                    subquery_expressions=raw_exists_requested or raw_in_requested,
+                    subquery_expressions=raw_exists_requested or raw_in_requested or raw_scalar_requested,
                 )
             if aggregate_clauses is not None and (
                 physical_chain_resolution is None
@@ -4724,7 +4849,7 @@ class PipelineNL2SQLGenerator:
             if predicate_expression_requested and physical_chain_resolution is None:
                 physical_chain_resolution = self._schema_resolve_physical_join_chain(
                     resolution_text, table_hint, schema, projection_expressions=True,
-                    subquery_expressions=raw_exists_requested or raw_in_requested,
+                    subquery_expressions=raw_exists_requested or raw_in_requested or raw_scalar_requested,
                 )
             if projection_spans is not None and physical_chain_resolution is None:
                 raise SchemaValidationError("projection expressions require a schema-aware physical join")
@@ -4862,7 +4987,7 @@ class PipelineNL2SQLGenerator:
                     resolution_text, table_hint, schema, whose_spans=whose_spans,
                 )
                 metric_text = text_lower
-            if raw_exists_requested or raw_in_requested:
+            if raw_exists_requested or raw_in_requested or raw_scalar_requested:
                 self._schema_resolve_raw_exists_conditions(text, table_context, schema, joins)
                 if raw_exists_requested and joins and "on_conditions" in joins[0]:
                     chain_tables = self._schema_chain_tables(table_context, joins, schema)
@@ -4871,8 +4996,10 @@ class PipelineNL2SQLGenerator:
                         raise SchemaValidationError("unowned EXISTS is unsupported in LEFT physical chains")
                     if len(correlated) > 1:
                         raise SchemaValidationError("correlated EXISTS crosses LEFT owners")
-            if raw_exists_spans or raw_in_spans:
-                metric_text = self._schema_mask_spans(metric_text, (*raw_exists_spans, *raw_in_spans))
+            if raw_exists_spans or raw_in_spans or raw_scalar_spans:
+                metric_text = self._schema_mask_spans(
+                    metric_text, (*raw_exists_spans, *raw_in_spans, *raw_scalar_spans),
+                )
             whose_conditions: list[str] = []
             path_conditions: list[_nl2sql_ir.PathCondition] = []
             seen_predicates: set[tuple[str, str, str, object]] = set()
@@ -4946,6 +5073,8 @@ class PipelineNL2SQLGenerator:
             count_metric = self._schema_resolve_count_metric(
                 text_lower, table_context, schema
             )
+            if raw_scalar_requested:
+                count_metric = None
             if multihop_unique_resolution is not None and count_metric is None:
                 count_metric = ("count", None)
             unique_count_spans = self._schema_unique_count_spans(
@@ -5026,6 +5155,20 @@ class PipelineNL2SQLGenerator:
                     schema,
                     suppress_quantity_token=count_metric is not None,
                 )
+            if raw_scalar_requested:
+                scalar_columns = [
+                    self._schema_validate_raw_scalar(
+                        text, span, schema,
+                    )
+                    for span in raw_scalar_spans
+                    if re.search(
+                        r"\b(?:where|whose|group(?:ed)?\s+by|order(?:ed)?\s+by)\b",
+                        executable_text[:span[0]],
+                        re.IGNORECASE,
+                    ) is None
+                ]
+                columns = [column for column in columns if column != "*"]
+                columns.extend(scalar_columns)
             if physical_chain_resolution is not None:
                 conditions = self._schema_resolve_chain_where_conditions(
                     condition_text, condition_original, table_context, schema, joins,
@@ -5185,6 +5328,8 @@ class PipelineNL2SQLGenerator:
             aggregations = self._schema_extract_aggregations(
                 metric_text, table_context, schema, count_metric
             )
+            if raw_scalar_requested:
+                aggregations = []
             if aggregate_bound is not None:
                 aggregations = aggregate_bound.aggregations
             if physical_chain_resolution is not None:
