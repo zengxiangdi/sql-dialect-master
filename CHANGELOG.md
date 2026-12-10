@@ -2,6 +2,40 @@
 
 All notable changes to SQL Dialect Master are documented here.
 
+## [1.22.0] - 2026-12-10
+
+### New
+
+- Added EXISTS/NOT EXISTS and IN/NOT IN subqueries for one-edge physical
+  joins, reusing the alias-aware chain ownership path.
+- Added single-level correlated EXISTS/NOT EXISTS with outer qualifiers
+  allowed only in the inner WHERE and canonical/alias scope isolation.
+- Added correlated IN/NOT IN with outer expression + inner correlation owner
+  union, LEFT placement, and native NOT IN semantics.
+- Added inner alias scope enforcement for one-edge and multi-hop subqueries.
+
+### Fixed
+
+- Kept LEFT cross-owner/unowned correlated subqueries fail closed.
+- Kept inner projection correlation, alias shadow, unknown qualifiers, and
+  one-edge aliases fail closed where required.
+- Upgraded sqlglot 30.38.0, FastAPI 0.165.2, httpx2/httpcore2 2.18.0,
+  pydantic-settings 2.16.4, and actions/setup-node 7.2.0.
+
+### Quality
+
+- Full suite: 5862 passed, 38 skipped in the local audit environment.
+- Coverage: 92.00%; all 8 guarded modules meet the 90% gate.
+- Ruff, mypy, Bandit, strict deprecation warnings, README and release
+  consistency checks pass.
+- Code scanning: 0 open alerts.
+
+### Notes
+
+- Scalar subqueries and nested/richer inner queries remain future phases.
+- No production server, firewall, database, or deployment configuration
+  changes are included.
+
 ## [1.21.0] - 2026-12-07
 
 ### New
