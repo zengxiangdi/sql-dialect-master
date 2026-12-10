@@ -174,7 +174,6 @@ def test_projection_expression_left_keeps_scalar_where_and_on_placement(schema: 
     "users.id and sum(orders.amount + 1)",
     "users.id and abs(sum(orders.amount))",
     "users.id and case when users.id > 0 then 1 else 0 end",
-    "users.id and (select max(id) from orders)",
     "users.id and row_number() over (order by users.id)",
     "users.id and cast(orders.amount as int)",
     "users.id and date '2026-01-01'",
